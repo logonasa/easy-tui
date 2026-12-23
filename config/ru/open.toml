@@ -1,0 +1,19 @@
+# Чем открывать файлы по Enter.
+
+# Пусто — $VISUAL, $EDITOR, затем nvim, vim, vi, nano (на Windows notepad).
+# Чтобы закрепить: editor = "nvim"
+editor = ""
+
+# Исполняемые файлы и скрипты: ask | embedded_terminal | suspend_tui
+exec_mode = "ask"
+
+# Свои правила проверяются первыми, сверху вниз. {} — путь к файлу.
+# mode: detach (отдельное окно) | suspend (занять терминал) | terminal (встроенный терминал)
+#
+# [[rule]]
+# ext = ["pdf"]
+# command = "zathura {}"
+#
+# [[rule]]
+# mime = "video/*"
+# command = "mpv {}"

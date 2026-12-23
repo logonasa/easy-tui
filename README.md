@@ -1,0 +1,219 @@
+# easy-tui
+
+A terminal file manager written in Rust: rich previews, several panels, background operations, search inside files, and network and cloud storage opened as ordinary folders.
+
+**English** · [Русский](README.ru.md)
+
+![A tour of easy-tui](docs/images/en/tour.gif)
+
+| | |
+|---|---|
+| ![Image preview](docs/images/en/photo.png) | ![PDF preview](docs/images/en/pdf.png) |
+| ![Search inside files](docs/images/en/search.png) | ![Storage](docs/images/en/storage.png) |
+
+## Features
+
+- **Previews:** code, Markdown, images, PDF, Office documents, archives, audio and video.
+- **Panels:** as many as fit, with a sidebar for pinned folders and disks.
+- **Background operations:** copying, moving and archiving with progress, speed and cancelling.
+- **Search:** by file name and, live as you type, inside files.
+- **Storage:** S3 and MinIO, SMB, NFS, SFTP, FTP, WebDAV, Google Drive, OneDrive, Dropbox and more.
+- **Built-in terminal** that follows the current folder, with text selection by mouse.
+- **Mouse and drag and drop**, also between windows in terminals that support it.
+- **English and Russian** interface, chosen from the system language.
+
+Runs on Linux, macOS, Windows and FreeBSD.
+
+## Installation
+
+Packages are on the [releases page](https://github.com/logonasa/easy-tui/releases). `x86_64` and `amd64` mean Intel/AMD, `aarch64` and `arm64` mean ARM.
+
+| System | File | How to install |
+|---|---|---|
+| Windows 10/11 | `…-windows-x86_64-setup.exe` | double-click; fzf, 7-Zip, poppler, ffmpeg and rclone are included |
+| Windows, portable | `…-windows-x86_64.exe` | just run it; install the tools separately |
+| macOS 13+ | `…-arm64.dmg` (Apple silicon), `…-x86_64.dmg` (Intel) | drag to Applications, then run the command below; tools are included |
+| Debian, Ubuntu | `…-linux-….deb` | `sudo apt install ./file.deb` |
+| Fedora, RHEL, openSUSE | `…-linux-….rpm` | `sudo dnf install ./file.rpm`; openSUSE: `sudo zypper install --allow-unsigned-rpm ./file.rpm` |
+| Alpine Linux | `…-linux-….apk` | `apk add --allow-untrusted ./file.apk`, then `apk add fzf 7zip poppler-utils ffmpeg rclone fuse3` |
+| FreeBSD 14 and 15 | `…-freebsd-amd64.pkg` | `pkg add ./file.pkg`, then `pkg install fzf 7-zip poppler-utils ffmpeg rclone` |
+
+The packages are not signed. On macOS, run this once after installing:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/easy-tui.app
+```
+
+On Windows, SmartScreen shows a warning: choose “More info”, then “Run anyway”.
+
+### From source
+
+You need a recent stable [Rust](https://rustup.rs). No system libraries are required.
+
+```sh
+cargo install --locked --path crates/easy-tui
+easy-tui --check      # shows which tools were found and what your terminal supports
+```
+
+To build the packages: `packaging/build-packages.sh` on Linux x86_64 (Linux, Windows, FreeBSD) and `packaging/macos/build-dmg.sh all` on a Mac. The requirements are listed at the top of each script.
+
+## Optional tools
+
+easy-tui works without any of them; only the matching feature is missing.
+
+| Tool | Used for | Debian/Ubuntu | Alpine | Homebrew | Windows | FreeBSD |
+|---|---|---|---|---|---|---|
+| fzf | `f` search (otherwise built in) | `fzf` | `fzf` | `fzf` | `winget install junegunn.fzf` | `fzf` |
+| 7-Zip | `A`, `E`, 7z/rar/iso previews | `7zip` | `7zip` | `sevenzip` | `winget install 7zip.7zip` | `7-zip` |
+| poppler | PDF previews | `poppler-utils` | `poppler-utils` | `poppler` | `scoop install poppler` | `poppler-utils` |
+| ffmpeg | media details and thumbnails, HEIC/AVIF | `ffmpeg` | `ffmpeg` | `ffmpeg` | `winget install Gyan.FFmpeg` | `ffmpeg` |
+| rclone | `g s` storage | `rclone fuse3` | `rclone fuse3` | `rclone` | `winget install Rclone.Rclone WinFsp.WinFsp` | `rclone` |
+| LibreOffice | opening documents, `.doc` previews | `libreoffice` | `libreoffice` | `--cask libreoffice` | `winget install TheDocumentFoundation.LibreOffice` | `libreoffice` |
+
+Icons need a [Nerd Font](https://www.nerdfonts.com) selected in your terminal. Without one, set `icons = "unicode"` or `"ascii"`. On macOS and Windows, plain icons are used automatically when no Nerd Font is installed.
+
+## Keys
+
+`F1` shows the full list, including your own changes. After `g` or `s`, a hint lists what can follow. Shortcuts also work with the Russian keyboard layout.
+
+| Keys | Action |
+|---|---|
+| `t` `Tab` `Shift+Tab` `w` | new panel, next, previous, close |
+| `S` | sidebar; `m` pins the current folder |
+| `Ctrl+c` `Ctrl+x` | copy, cut |
+| `Ctrl+v` / `p` | paste and replace / keep both (`file_1.txt`) |
+| `Shift+↑↓`, `Ctrl+↑↓`, `Space`, `Ctrl+a` | range, move without clearing, one file, everything |
+| `d` / `D` | move to trash / delete permanently |
+| `r` `a` | rename (several files open in your editor), create (`name/` makes a folder) |
+| `f` | find a file by name in this folder and below (fzf) |
+| `F` | filter the list as you type; an empty filter shows everything |
+| `/` `n` `N` | jump to a matching name, next, previous |
+| `g r` | search inside files |
+| `g s` | network and cloud storage |
+| `s s` `s c` `s z` `s n` | sort by modification time, creation time, size, name |
+| `g h` `g d` `g c` `g Space` `g g` `G` | home, downloads, configuration, go to a path, top, bottom |
+| `A` `E` | compress, extract |
+| `` ` ``, `Ctrl+]` or `F12` | built-in terminal, return from it |
+| `J` `K` | scroll the preview, turn PDF pages |
+
+In the side windows the same keys act on the window itself: in Processes `d` cancels or removes a task, `D` clears finished ones and `Enter` shows the error; in Clipboard `d` removes an item; in Pinned `J`/`K` change the order.
+
+### Search inside files
+
+Open a folder, press `g`, then `r`, and start typing. Matching lines appear with file names and line numbers.
+
+- All files in the folder and below are searched, including hidden ones. Binary files and `.git` are skipped.
+- `Enter` goes to the file and scrolls the preview to the line.
+- Lowercase text ignores case; a capital letter makes the search case-sensitive. Regular expressions work: `error|warning`.
+- Files listed in `.gitignore` are searched only if nothing was found elsewhere.
+- The first 5000 lines are shown.
+
+### Storage
+
+`g s` lists your connections. A connected storage is an ordinary folder, so previews, copying, search and the terminal all work in it. It appears in the sidebar; `↑3` next to its name means that three files are still uploading.
+
+| Key | Action |
+|---|---|
+| `Enter` | connect and open |
+| `n` | new connection |
+| `x` | disconnect; if files are still uploading, press `x` again to disconnect anyway |
+| `d` | forget the connection; files in the storage stay |
+
+There are forms for S3 and MinIO, SMB, NFS, SFTP, FTP/FTPS, WebDAV (Nextcloud, ownCloud), Google Drive, OneDrive and SharePoint, Dropbox, Yandex Disk, Mail.ru Cloud, Box, pCloud, MEGA, Backblaze B2 and Azure Blob. “Other” starts the rclone setup wizard for the rest. Connections already set up in rclone are listed too.
+
+- **Clouds** open a sign-in page in the browser. Over SSH, run the command from the hint (such as `rclone authorize "dropbox"`) on your own computer and paste the result into “Token”.
+- **Google Drive** needs your own Client ID, because Google is retiring the shared rclone key. [How to get one](https://rclone.org/drive/#making-your-own-client-id).
+- **SFTP** verifies the server only if it is already in `~/.ssh/known_hosts`, so connect to a new server once with plain `ssh` first.
+- **NFS** is mounted by the system. Without root you need the sudo password, and on Linux the `nfs-common` or `nfs-utils` package. The mount stays after you quit. Not supported on Windows.
+- **Writes** go through a disk cache (up to 10 GB in `~/.cache/rclone`) and upload in the background. easy-tui warns you if you quit before they finish; they resume the next time you connect the same storage.
+- **Deleting** is permanent: there is no trash in a storage. Folder sizes are not calculated, and binary files over 50 MB are not downloaded for previews.
+- **Passwords** are kept in `rclone.conf`, readable only by you. They are obscured, not encrypted; S3 keys and cloud tokens are stored as is. An encrypted `rclone.conf` is not supported.
+- **Windows** also needs [WinFsp](https://winfsp.dev): `winget install WinFsp.WinFsp`. macOS needs nothing extra.
+
+Tested so far: S3, MinIO, SMB, SFTP, FTP, WebDAV and NFS. Sign-in to the commercial clouds has not been tested with real accounts yet, so reports are welcome.
+
+### Mouse, and drag and drop
+
+A click selects a row, a second click opens it, and the wheel scrolls.
+
+**Inside easy-tui** you can drag files in any terminal with mouse support: onto a folder, another panel, the sidebar or the built-in terminal (which receives the quoted paths). Dragging a selected file takes the whole selection. When you drop, a menu offers to move or copy; with `Ctrl` files are copied right away, and `Esc` cancels. To skip the menu, set `drop_action = "move"` or `"copy"`.
+
+**Between windows** easy-tui uses the [kitty protocol](https://sw.kovidgoyal.net/kitty/dnd-protocol/), so the terminal has to support it; `easy-tui --check` tells you.
+
+- Drag files past the edge of the window to give them to another program. They are always copied.
+- Over SSH the contents travel through the terminal itself. easy-tui asks first, because keys do not work until the transfer is done and only closing the tab stops it. Use `scp` for large files.
+
+### Copying from the built-in terminal
+
+Drag over text and release: it is in the system clipboard. A double click copies a word, path or address, a triple click a line. To include text that has scrolled away, turn the wheel while holding the button.
+
+On your own computer this works in any terminal (Linux needs `wl-copy`, `xclip` or `xsel`). Over SSH it uses OSC 52: in iTerm2 turn on Settings → General → Selection → “Applications in terminal may access clipboard”. The macOS Terminal does not support it.
+
+### Good to know
+
+- **`Ctrl+v` merges folders:** files with the same name are replaced, the others stay.
+- When moving between disks, the original is removed only after the size of the copy is checked; `verify_content = true` compares the bytes.
+- Zip passwords are ASCII only, a limitation of 7-Zip. Use 7z for anything else.
+
+## Stay in the last folder after quitting
+
+**bash and zsh** (`~/.bashrc`, `~/.zshrc`):
+
+```sh
+et() {
+  local f d; f="$(mktemp)" || return
+  easy-tui --cwd-file="$f" "$@"
+  d="$(cat "$f"; printf x)"; d="${d%x}"; rm -f "$f"
+  [ -n "$d" ] && [ "$d" != "$PWD" ] && cd -- "$d"
+}
+```
+
+**fish** (`~/.config/fish/functions/et.fish`):
+
+```fish
+function et
+    set -l f (mktemp)
+    easy-tui --cwd-file=$f $argv
+    set -l d (cat $f | string collect)
+    rm -f $f
+    test -n "$d"; and cd -- $d
+end
+```
+
+**PowerShell** (`$PROFILE`):
+
+```powershell
+function et {
+    $f = New-TemporaryFile
+    easy-tui "--cwd-file=$f" @args
+    $d = Get-Content $f -Raw -Encoding utf8
+    Remove-Item $f
+    if ($d) { Set-Location -LiteralPath $d }
+}
+```
+
+## Configuration
+
+Files are created on the first start in `~/.config/easy-tui/` (or `$XDG_CONFIG_HOME`), on Windows in `%APPDATA%\easy-tui\`:
+
+- `config.toml`: general settings; `language` is `"auto"` (same as the system), `"en"` or `"ru"`;
+- `keymap.toml`: keys; conflicts are reported at startup;
+- `theme.toml`: colors and gradients; other palettes go to `themes/<name>.toml`;
+- `open.toml`: what files are opened with;
+- `pins.toml`: pinned folders.
+
+Commented copies are in [config/](config).
+
+### Graphics
+
+easy-tui asks the terminal what it supports: Kitty, iTerm2 or Sixel graphics, otherwise half blocks. You can choose with `graphics` in `config.toml`. With half blocks, PDF files are shown as text. On Windows, images need Windows Terminal 1.22 or newer (`winget install Microsoft.WindowsTerminal`). In tmux, add `set -g allow-passthrough on`.
+
+## Limitations
+
+- On Windows the built-in terminal does not follow the panel folder and does not accept commands while a shell is open.
+- Exchanging files with other windows does not work inside tmux or on Windows; dragging inside easy-tui does.
+- kitty 0.51.1 on X11 rejects files from other windows, as it does for its own `kitten dnd`. It works on Wayland.
+
+## License
+
+[MIT](LICENSE). The programs bundled with the Windows and macOS versions have [their own licenses](THIRD-PARTY.md). The code comments are in Russian; issues and pull requests in English or Russian are welcome.

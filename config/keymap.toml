@@ -1,0 +1,83 @@
+# easy-tui keyboard shortcuts.
+# action = ["keys", ...]; for a sequence put a space between keys: "g h".
+# Modifiers: ctrl+ alt+ shift+. A capital letter means Shift: "D".
+# An empty list [] turns the action off. Conflicts are checked at startup.
+# To make F search inside files: content_search = ["F"], filter = [].
+
+[keys]
+
+# Navigation
+up                 = ["up", "k"]  # Up
+down               = ["down", "j"]  # Down
+parent             = ["left", "h", "backspace"]  # Parent folder
+enter_dir          = ["right", "l"]  # Enter folder
+top                = ["g g", "home"]  # Go to the top
+bottom             = ["G", "end"]  # Go to the bottom
+page_up            = ["pageup", "ctrl+u"]  # Page up
+page_down          = ["pagedown", "ctrl+d"]  # Page down
+open               = ["enter"]  # Open file or folder
+
+# Windows
+new_panel          = ["t"]  # New file panel
+next_panel         = ["tab"]  # Next panel
+prev_panel         = ["shift+tab"]  # Previous panel
+close_panel        = ["w"]  # Close panel
+focus_sidebar      = ["S"]  # Sidebar: folders, Pinned, Disks
+focus_clipboard    = ["c"]  # Clipboard window: focus, then hide
+focus_processes    = ["P"]  # Processes window
+toggle_runner      = ["`"]  # Built-in terminal
+zoom_runner        = ["Z"]  # Toggle full-screen terminal
+leave_runner       = ["ctrl+]", "f12"]  # Return from the terminal to easy-tui
+preview_down       = ["J"]  # Scroll preview or PDF forward
+preview_up         = ["K"]  # Scroll preview or PDF back
+
+# File operations
+cut                = ["ctrl+x"]  # Cut
+copy               = ["ctrl+c"]  # Copy
+paste_overwrite    = ["ctrl+v"]  # Paste, replacing files
+paste_rename       = ["p"]  # Paste, keeping both (adds _1)
+create             = ["a"]  # New file or folder (name/)
+rename             = ["r"]  # Rename; several files open in the editor
+trash              = ["d"]  # Move to trash
+delete             = ["D"]  # Delete permanently
+copy_path          = ["y"]  # Copy path to the system clipboard
+
+# Selection
+select_all         = ["ctrl+a"]  # Select all
+extend_up          = ["shift+up"]  # Extend selection up
+extend_down        = ["shift+down"]  # Extend selection down
+skip_up            = ["ctrl+up"]  # Up, keeping the selection
+skip_down          = ["ctrl+down"]  # Down, keeping the selection
+toggle_select      = ["space"]  # Toggle one file
+cancel             = ["esc"]  # Clear selection, close window
+
+# Search and sorting
+find               = ["f"]  # Find files with fzf
+filter             = ["F"]  # Filter the list as you type
+search             = ["/"]  # Search in the current folder
+search_next        = ["n"]  # Next match
+search_prev        = ["N"]  # Previous match
+content_search     = ["g r"]  # Search inside files
+sort_mtime         = ["s s"]  # Sort by modification time
+sort_ctime         = ["s c"]  # Sort by creation time
+sort_size          = ["s z"]  # Sort by size
+sort_name          = ["s n"]  # Sort by name
+
+# Archives
+compress           = ["A"]  # Compress with 7-Zip
+extract            = ["E"]  # Extract with 7-Zip
+
+# Go to
+go_home            = ["g h"]  # Home folder
+go_downloads       = ["g d"]  # Downloads folder
+go_storage         = ["g s"]  # Storage: S3, SMB, NFS, SFTP, clouds
+go_config          = ["g c"]  # Configuration folder
+go_to              = ["g space"]  # Go to a path
+follow_link        = ["g l"]  # Follow symlink
+
+# Other
+pin                = ["m"]  # Pin or unpin folder
+toggle_hidden      = ["."]  # Hidden files
+refresh            = ["f5"]  # Refresh folder
+help               = ["f1"]  # This help
+quit               = ["q"]  # Quit

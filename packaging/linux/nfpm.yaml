@@ -1,0 +1,39 @@
+name: easy-tui
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+release: "1"
+section: utils
+priority: optional
+maintainer: easy-tui <easy-tui@noreply.invalid>
+description: |
+  Terminal file manager with previews
+  Panels, previews, background operations, archives, search by name and
+  contents, network and cloud storage. English and Russian interface.
+homepage: https://github.com/logonasa/easy-tui
+license: MIT
+contents:
+  - src: ${STAGE}/easy-tui
+    expand: true
+    dst: /usr/bin/easy-tui
+    file_info: { mode: 0755 }
+  - dst: /usr/share/doc/easy-tui
+    type: dir
+  - src: README.md
+    dst: /usr/share/doc/easy-tui/README.md
+    file_info: { mode: 0644 }
+  - src: LICENSE
+    dst: /usr/share/doc/easy-tui/LICENSE
+    file_info: { mode: 0644 }
+  - src: packaging/linux/easy-tui.desktop
+    dst: /usr/share/applications/easy-tui.desktop
+    file_info: { mode: 0644 }
+  - src: packaging/icon.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/easy-tui.svg
+    file_info: { mode: 0644 }
+# Программа работает и без утилит, поэтому они рекомендованы, а не обязательны. В apk рекомендаций нет.
+overrides:
+  deb:
+    recommends: [fzf, 7zip, poppler-utils, ffmpeg, rclone, fuse3]
+  rpm:
+    recommends: [fzf, 7zip, poppler-utils, ffmpeg-free, rclone, fuse3]

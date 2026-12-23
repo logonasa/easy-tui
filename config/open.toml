@@ -1,0 +1,19 @@
+# What Enter opens files with.
+
+# Empty: $VISUAL, $EDITOR, then nvim, vim, vi, nano (notepad on Windows).
+# To choose one: editor = "nvim"
+editor = ""
+
+# Executables and scripts: ask | embedded_terminal | suspend_tui
+exec_mode = "ask"
+
+# Your own rules are checked first, from top to bottom. {} is the file path.
+# mode: detach (separate window) | suspend (take over the terminal) | terminal (built-in terminal)
+#
+# [[rule]]
+# ext = ["pdf"]
+# command = "zathura {}"
+#
+# [[rule]]
+# mime = "video/*"
+# command = "mpv {}"

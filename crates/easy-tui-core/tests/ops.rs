@@ -1,0 +1,284 @@
+//! Файловые операции на настоящей ФС через настоящий планировщик.
+use easy_tui_core::archive::{self, Compress, Extract, ExtractTo};
+use easy_tui_core::fsops::Conflict::{self, *};
+use easy_tui_core::tasks::*;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+fn manager() -> Manager {
+    let o = Options { workers: 2, verify_content: true, seven_zip: archive::find_7z("") };
+    Manager::new(o, |_| {})
+}
+fn wait(t: &Arc<Task>) -> Status {
+    let s = Instant::now();
+    while t.active() {
+        assert!(s.elapsed() < Duration::from_secs(30), "зависла: {}", t.title);
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    t.status()
+}
+fn paste(m: &mut Manager, items: &[PathBuf], dest: &Path, cut: bool, policy: Conflict) -> Status {
+    wait(&m.submit(Job::Paste { items: items.to_vec(), dest: dest.into(), cut, policy }))
+}
+fn put(p: &Path, s: &str) {
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, s).unwrap();
+}
+fn get(p: impl AsRef<Path>) -> String {
+    fs::read_to_string(p).unwrap()
+}
+fn ls(p: &Path) -> Vec<String> {
+    let mut v: Vec<_> = fs::read_dir(p).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    v.sort();
+    v
+}
+struct Dirs(#[allow(dead_code)] tempfile::TempDir, PathBuf, PathBuf);
+fn dirs() -> Dirs {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = (d.path().join("a"), d.path().join("b"));
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&b).unwrap();
+    Dirs(d, a, b)
+}
+
+#[test]
+fn copy_without_overwrite_adds_suffix() {
+    let (d, mut m) = (dirs(), manager());
+    put(&d.1.join("a.tar.gz"), "new");
+    put(&d.1.join("dir/x"), "x");
+    let items = [d.1.join("a.tar.gz"), d.1.join("dir")];
+    for _ in 0..3 {
+        assert_eq!(paste(&mut m, &items, &d.2, false, Rename), Status::Done);
+    }
+    assert_eq!(ls(&d.2), ["a.tar.gz", "a_1.tar.gz", "a_2.tar.gz", "dir", "dir_1", "dir_2"]);
+    assert_eq!(get(d.2.join("dir_2/x")), "x");
+}
+
+#[test]
+fn overwrite_replaces_files_and_merges_dirs() {
+    let (d, mut m) = (dirs(), manager());
+    put(&d.1.join("dir/same"), "new");
+    put(&d.1.join("dir/deep/add"), "add");
+    put(&d.2.join("dir/same"), "old");
+    put(&d.2.join("dir/keep"), "keep");
+    for cut in [false, true] {
+        assert_eq!(paste(&mut m, &[d.1.join("dir")], &d.2, cut, Overwrite), Status::Done);
+        assert_eq!(get(d.2.join("dir/same")), "new");
+        assert_eq!(get(d.2.join("dir/keep")), "keep");
+        assert_eq!(get(d.2.join("dir/deep/add")), "add");
+    }
+    assert!(ls(&d.1).is_empty(), "после перемещения источника нет");
+    assert_eq!(ls(&d.2.join("dir")), ["deep", "keep", "same"], "временных файлов не осталось");
+}
+
+#[test]
+fn move_with_suffix() {
+    let (d, mut m) = (dirs(), manager());
+    put(&d.1.join("f.txt"), "1");
+    put(&d.1.join("dir/x"), "2");
+    put(&d.2.join("f.txt"), "old");
+    put(&d.2.join("dir/x"), "old");
+    assert_eq!(paste(&mut m, &[d.1.join("f.txt"), d.1.join("dir")], &d.2, true, Rename), Status::Done);
+    assert_eq!((get(d.2.join("f.txt")), get(d.2.join("f_1.txt"))), ("old".into(), "1".into()));
+    assert_eq!((get(d.2.join("dir/x")), get(d.2.join("dir_1/x"))), ("old".into(), "2".into()));
+    assert!(ls(&d.1).is_empty());
+}
+
+#[test]
+fn pasting_onto_itself_is_safe() {
+    let (d, mut m) = (dirs(), manager());
+    put(&d.1.join("f.txt"), "data");
+    assert_eq!(paste(&mut m, &[d.1.join("f.txt")], &d.1, true, Overwrite), Status::Done);
+    assert_eq!(ls(&d.1), ["f.txt"]);
+    assert_eq!(paste(&mut m, &[d.1.join("f.txt")], &d.1, false, Overwrite), Status::Done);
+    assert_eq!(ls(&d.1), ["f.txt", "f_1.txt"]);
+    assert_eq!(get(d.1.join("f.txt")), "data");
+    // каталог внутрь себя
+    put(&d.1.join("dir/sub/x"), "x");
+    for cut in [false, true] {
+        let s = paste(&mut m, &[d.1.join("dir")], &d.1.join("dir/sub"), cut, Overwrite);
+        assert!(matches!(s, Status::Failed(e) if e.contains("inside itself")));
+    }
+    assert_eq!(get(d.1.join("dir/sub/x")), "x");
+}
+
+#[test]
+fn type_mismatch_keeps_both() {
+    let (d, mut m) = (dirs(), manager());
+    put(&d.1.join("x"), "file");
+    put(&d.2.join("x/inner"), "dir");
+    assert!(matches!(paste(&mut m, &[d.1.join("x")], &d.2, true, Overwrite), Status::Failed(_)));
+    assert_eq!((get(d.1.join("x")), get(d.2.join("x/inner"))), ("file".into(), "dir".into()));
+}
+
+#[cfg(unix)]
+#[test]
+fn links_modes_and_odd_names() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let (d, mut m) = (dirs(), manager());
+    put(&d.1.join("dir/имя с 'кавычкой' *\n.sh"), "#!");
+    let f = d.1.join("dir/имя с 'кавычкой' *\n.sh");
+    fs::set_permissions(&f, fs::Permissions::from_mode(0o751)).unwrap();
+    symlink("nowhere", d.1.join("dir/broken")).unwrap();
+    symlink("..", d.1.join("dir/loop")).unwrap();
+    assert_eq!(paste(&mut m, &[d.1.join("dir")], &d.2, false, Overwrite), Status::Done);
+    let to = d.2.join("dir");
+    assert_eq!(fs::read_link(to.join("broken")).unwrap(), Path::new("nowhere"));
+    assert_eq!(fs::read_link(to.join("loop")).unwrap(), Path::new(".."));
+    let (a, b) = (fs::metadata(&f).unwrap(), fs::metadata(to.join(f.file_name().unwrap())).unwrap());
+    assert_eq!(b.permissions().mode() & 0o777, 0o751);
+    assert_eq!(a.modified().unwrap(), b.modified().unwrap());
+    // канал не подвешивает копирование, остальное копируется
+    let fifo = d.1.join("dir/pipe");
+    if std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()) {
+        let s = paste(&mut m, &[d.1.join("dir")], &d.2, false, Rename);
+        assert!(matches!(s, Status::Failed(e) if e.contains("special files")));
+        assert!(d.2.join("dir_1/broken").symlink_metadata().is_ok());
+    }
+    // удаление убирает ссылку, а не её цель
+    assert_eq!(wait(&m.submit(Job::Delete(vec![to]))), Status::Done);
+    assert!(d.2.exists() && f.exists());
+}
+
+/// /dev/shm и временный каталог обычно на разных ФС — это и есть настоящий EXDEV.
+#[cfg(target_os = "linux")]
+#[test]
+fn move_across_filesystems() {
+    use std::os::unix::fs::MetadataExt;
+    let (d, mut m) = (dirs(), manager());
+    let Ok(shm) = tempfile::tempdir_in("/dev/shm") else { return };
+    if fs::metadata(shm.path()).unwrap().dev() == fs::metadata(&d.1).unwrap().dev() {
+        eprintln!("пропущено: одна файловая система");
+        return;
+    }
+    put(&d.1.join("dir/deep/x"), &"z".repeat(700_000));
+    put(&d.1.join("dir/empty"), "");
+    put(&d.1.join("f"), "new");
+    put(&shm.path().join("f"), "old");
+    let s = paste(&mut m, &[d.1.join("dir"), d.1.join("f")], shm.path(), true, Overwrite);
+    assert_eq!(s, Status::Done);
+    assert!(ls(&d.1).is_empty());
+    assert_eq!(get(shm.path().join("dir/deep/x")).len(), 700_000);
+    assert_eq!(get(shm.path().join("f")), "new");
+    assert_eq!(ls(shm.path()), ["dir", "f"]);
+}
+
+#[test]
+fn cancel_leaves_no_garbage() {
+    let (d, mut m) = (dirs(), manager());
+    let big = d.1.join("big");
+    fs::File::create(&big).unwrap().set_len(8 << 30).unwrap(); // разреженный
+    put(&d.2.join("big"), "old");
+    for policy in [Overwrite, Rename] {
+        let t = m.submit(Job::Paste { items: vec![big.clone()], dest: d.2.clone(), cut: false, policy });
+        while t.progress.done.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            assert!(t.active());
+            std::thread::yield_now();
+        }
+        t.cancel.cancel();
+        assert_eq!(wait(&t), Status::Cancelled);
+    }
+    assert_eq!(ls(&d.2), ["big"]);
+    assert_eq!(get(d.2.join("big")), "old");
+}
+
+#[test]
+fn parallel_pastes_do_not_clobber() {
+    let (d, mut m) = (dirs(), manager());
+    put(&d.1.join("f.txt"), "x");
+    let ts: Vec<_> = (0..12)
+        .map(|_| m.submit(Job::Paste { items: vec![d.1.join("f.txt")], dest: d.2.clone(), cut: false, policy: Rename }))
+        .collect();
+    assert!(ts.iter().all(|t| wait(t) == Status::Done));
+    assert_eq!(ls(&d.2).len(), 12);
+    assert_eq!(m.active(), 0);
+    m.clear_finished();
+    assert!(m.tasks.is_empty());
+}
+
+#[test]
+fn compress_and_extract_with_7z() {
+    if archive::find_7z("").is_none() {
+        eprintln!("пропущено: 7z не установлен");
+        return;
+    }
+    let (d, mut m) = (dirs(), manager());
+    put(&d.1.join("dir/@список"), "a");
+    put(&d.1.join("dir/б в.txt"), &"текст ".repeat(1000));
+    put(&d.1.join("-dash"), "b");
+    for f in archive::FORMATS {
+        for password in [None, Some(if *f == "zip" { "p@ ss" } else { "п@ роль" }.to_string())] {
+            if password.is_some() && f.starts_with("tar") {
+                continue;
+            }
+            let c = m.submit(Job::Compress(Compress {
+                dir: d.1.clone(),
+                names: vec!["dir".into(), "-dash".into()],
+                out_name: format!("out.{f}"),
+                format: f.to_string(),
+                level: 5,
+                password: password.clone(),
+            }));
+            assert_eq!(wait(&c), Status::Done, "{f}");
+            let arc = c.results()[0].clone();
+            let x = |m: &mut Manager, to, overwrite, password: Option<String>| {
+                let j = Extract { archive: arc.clone(), dest: d.2.clone(), to, overwrite, password };
+                let t = m.submit(Job::Extract(j));
+                (wait(&t), t.results())
+            };
+            if password.is_some() {
+                for bad in [None, Some("нет".to_string())] {
+                    let s = x(&mut m, ExtractTo::Subdir, false, bad).0;
+                    assert!(matches!(&s, Status::Failed(e) if archive::needs_password(e)), "{f}: {s:?}");
+                }
+                assert!(ls(&d.2).is_empty(), "неудачная распаковка убрана: {:?}", ls(&d.2));
+            }
+            for want in ["out", "out_1"] {
+                let (s, r) = x(&mut m, ExtractTo::Subdir, false, password.clone());
+                assert_eq!(s, Status::Done, "{f}");
+                // повторный архив сам называется out_1, поэтому сверяем только наличие имени
+                assert!(r[0].file_name().unwrap().to_str().unwrap().starts_with(want));
+                assert_eq!(get(r[0].join("dir/@список")), "a");
+                assert_eq!(get(r[0].join("-dash")), "b");
+                assert_eq!(get(r[0].join("dir/б в.txt")).len(), "текст ".len() * 1000);
+            }
+            assert_eq!(x(&mut m, ExtractTo::Here, true, password.clone()).0, Status::Done);
+            fs::write(d.2.join("-dash"), "mine").unwrap();
+            assert_eq!(x(&mut m, ExtractTo::Here, false, password.clone()).0, Status::Done);
+            assert_eq!(get(d.2.join("-dash")), "mine", "без замены чужой файл цел");
+            assert_eq!(get(d.2.join("-dash_1")), "b");
+            for n in ls(&d.2) {
+                let p = d.2.join(n);
+                if p.is_dir() { fs::remove_dir_all(p).unwrap() } else { fs::remove_file(p).unwrap() }
+            }
+        }
+    }
+    assert!(!ls(&d.1).iter().any(|n| n.starts_with(".easy-tui")));
+}
+
+/// Корзина проверяется в отдельном XDG_DATA_HOME, чтобы не засорять настоящую.
+#[cfg(target_os = "linux")]
+#[test]
+fn trash_keeps_file_restorable() {
+    if std::env::var_os("EASY_TUI_TRASH_CHILD").is_none() {
+        let home = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let s = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["trash_keeps_file_restorable", "--exact"])
+            .env("EASY_TUI_TRASH_CHILD", home.path())
+            .env("XDG_DATA_HOME", home.path().join("data"))
+            .status()
+            .unwrap();
+        assert!(s.success());
+        return;
+    }
+    let home = PathBuf::from(std::env::var_os("EASY_TUI_TRASH_CHILD").unwrap());
+    let f = home.join("в корзину.txt");
+    put(&f, "data");
+    let mut m = manager();
+    assert_eq!(wait(&m.submit(Job::Trash(vec![f.clone()]))), Status::Done);
+    assert!(!f.exists());
+    assert_eq!(get(home.join("data/Trash/files/в корзину.txt")), "data");
+    assert!(matches!(wait(&m.submit(Job::Trash(vec![f]))), Status::Failed(_)));
+}

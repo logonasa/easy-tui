@@ -1,0 +1,43 @@
+# Общие настройки easy-tui. Любую строку можно удалить — возьмётся значение по умолчанию.
+
+language = "auto"            # auto — как в системе | ru | en
+theme = "theme"              # "theme" — файл theme.toml; иначе themes/<имя>.toml
+icons = "auto"               # auto | nerd | unicode | ascii
+pixel_badge = false          # пиксельный значок в заголовке боковой панели
+graphics = "auto"            # auto | kitty | iterm2 | sixel | halfblocks | off
+mouse = true
+drag_and_drop = true         # обмен файлами с другими окнами (терминал kitty)
+drop_action = "ask"          # перетащили внутри easy-tui: ask | move | copy; с Ctrl всегда копия
+confirm_remote_drop = true   # спрашивать перед приёмом файлов по SSH: на ходу его не прервать
+
+show_hidden = false
+dirs_first = true            # каталоги всегда выше файлов
+sort = "name"                # name | mtime | ctime | size
+sort_repeat_inverts = true   # повтор "s s" меняет порядок на обратный
+
+focus_new_panel = true       # t сразу переходит в новую панель
+min_panel_width = 32
+max_columns = 3              # файловых панелей в ряд
+enter_opens_files = false    # l и → открывают и файлы, а не только каталоги
+
+select_all_hidden = true     # Ctrl+a захватывает показанные скрытые файлы
+clear_selection_on_move = true  # обычное движение сбрасывает выделение (отметки Space остаются)
+confirm_trash = false        # D подтверждается всегда
+
+workers = 2                  # файловых операций одновременно
+verify_content = false       # при переносе между дисками сверять содержимое, а не только размер
+
+preview_text_kb = 256
+preview_line_numbers = true
+preview_cache_mb = 64
+media_thumbnails = true      # кадр из видео и обложка аудио
+
+shell = ""                   # пусто — $SHELL, на Windows PowerShell
+terminal_sync_cwd = true     # терминал переходит в каталог активной панели
+config_dir = ""              # куда ведёт "g c"; пусто — ~/.config, на Windows %APPDATA%
+
+[tools]                      # пусто — поиск в PATH
+seven_zip = ""
+fzf = ""
+libreoffice = ""
+rclone = ""

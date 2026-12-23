@@ -1,0 +1,67 @@
+# Builds the packages for every system. A tag such as v0.3.0 also creates a DRAFT release:
+# nobody sees it until it is published by hand on the releases page.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  packages:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-freebsd, os: ubuntu-latest, run: packaging/build-packages.sh linux freebsd }
+          - { name: windows, os: ubuntu-latest, run: packaging/build-packages.sh windows }
+          - name: sources
+            os: ubuntu-latest
+            run: |
+              mkdir dist
+              version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+              python3 packaging/fetch-sources.py "dist/easy-tui-$version-third-party-sources.tar"
+          - { name: macos-arm64, os: macos-latest, run: packaging/macos/build-dmg.sh arm64 }
+          - { name: macos-x86_64, os: macos-latest, run: packaging/macos/build-dmg.sh x86_64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag must match the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - name: Build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends gcc-mingw-w64-x86-64-win32 nsis clang lld
+      - run: ${{ matrix.run }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: dist/easy-tui-*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+  draft:
+    if: github.ref_type == 'tag'
+    needs: packages
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with: { path: dist, merge-multiple: true }
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum easy-tui-* > SHA256SUMS.txt
+          export GH_REPO=$GITHUB_REPOSITORY
+          case $(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null || echo none) in
+            none)
+              gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+                --title "easy-tui ${GITHUB_REF_NAME#v}" --generate-notes easy-tui-* SHA256SUMS.txt ;;
+            true) gh release upload "$GITHUB_REF_NAME" --clobber easy-tui-* SHA256SUMS.txt ;;
+            *) echo "$GITHUB_REF_NAME is already published, its files are left alone" >&2; exit 1 ;;
+          esac

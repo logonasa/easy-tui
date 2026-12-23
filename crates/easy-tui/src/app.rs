@@ -1,0 +1,2055 @@
+//! Состояние приложения и реакция на события. Ввод-вывод здесь не выполняется:
+//! он уходит в фоновые потоки, а результат возвращается сообщением `Msg`.
+use easy_tui_core::{tr, trf};
+use crate::stores::{self, Stores};
+use crate::edit::Edit;
+use crate::icons::Icons;
+use crate::opener::{self, Launch};
+use crate::panel::Panel;
+use crate::preview::{self, Env, Preview};
+use crate::runner::{default_shell, Runner};
+use crate::theme::Palette;
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use easy_tui_core::archive::{self, Compress, Extract, ExtractTo};
+use easy_tui_core::config::{RunMode, Settings};
+use easy_tui_core::entry::{self, Entry, Sort, SortBy};
+use easy_tui_core::fsops::Conflict;
+use easy_tui_core::keymap::{info, Action, Code, Key, Step};
+use easy_tui_core::places::{self, Place};
+use easy_tui_core::storage::{self, Storage};
+use easy_tui_core::tasks::{Job, Manager, Options, Status, Task};
+use easy_tui_core::{proc, rename, CancellationToken};
+use ratatui::layout::{Position, Rect};
+use crate::drag::{Drag, Press};
+use crate::search::Hit;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+use tokio::runtime::Handle;
+use tokio::sync::mpsc::UnboundedSender;
+
+#[cfg_attr(not(unix), allow(dead_code))] // приём файлов из других окон есть только в Unix
+pub enum Msg {
+    Input(Event),
+    Dir { panel: u64, gen: u64, path: PathBuf, mtime: Option<SystemTime>, result: Result<Vec<Entry>, String> },
+    Sizes { panel: u64, gen: u64, sizes: Vec<(PathBuf, u64)> },
+    Changed(Vec<u64>),
+    Preview { key: preview::Key, result: Result<Preview, String> },
+    Task(Arc<Task>),
+    Disks(Vec<Place>),
+    ClipSize(u64, u64),
+    Suggest(u64, Vec<String>),
+    Walked(u64, bool),
+    Matched(u64, usize, Vec<String>),
+    /// Поиск текста: строки очередного файла и завершение с замечанием.
+    Hits(u64, Vec<Hit>),
+    HitsDone(u64, Option<String>),
+    /// Быстрая операция закончилась: текст ошибки или файл, на который встать.
+    Did(Result<Option<PathBuf>, String>),
+    Launch(PathBuf, Launch),
+    Wake,
+    Say(String),
+    /// Приняты файлы из другого окна.
+    Dropped { dest: PathBuf, items: Vec<PathBuf>, staging: Option<PathBuf> },
+    TypePaths(Vec<PathBuf>),
+    DropFailed(String),
+    /// Хранилища: номер окна и что произошло.
+    Store(u64, stores::Done),
+    AskReceive(Vec<String>, std::sync::mpsc::Sender<bool>),
+    #[cfg(unix)]
+    Dnd(crate::term_input::Packet),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Focus {
+    Files,
+    Sidebar,
+    Processes,
+    Clipboard,
+    Runner,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RunnerView {
+    Hidden,
+    Split,
+    Full,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    Standard,
+    Pinned,
+    Disks,
+}
+
+pub struct Clip {
+    pub items: Vec<PathBuf>,
+    pub cut: bool,
+    pub size: Option<u64>,
+    gen: u64,
+}
+
+pub enum Purpose {
+    Create,
+    Rename(PathBuf),
+    Filter,
+    Search(usize),
+}
+
+pub enum Yes {
+    Delete(Vec<PathBuf>),
+    Trash(Vec<PathBuf>),
+    Quit,
+    /// Забыть подключение к хранилищу: имя и признак NFS.
+    Forget(String, bool),
+    /// Начать приём файлов. Закрытое окно означает отказ.
+    Receive(std::sync::mpsc::Sender<bool>),
+}
+
+/// Окно поиска текста внутри файлов.
+pub struct Grep {
+    pub edit: Edit,
+    pub base: PathBuf,
+    pub hits: Vec<Hit>,
+    pub sel: usize,
+    /// Поиск ещё идёт.
+    pub busy: bool,
+    pub note: Option<String>,
+    pub files: Arc<AtomicUsize>,
+    /// Показаны ещё прежние строки: новый запрос пока ничего не дал.
+    old: bool,
+    cancel: CancellationToken,
+    gen: u64,
+}
+
+impl Drop for Grep {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+pub struct Finder {
+    pub title: String,
+    pub edit: Edit,
+    pub base: PathBuf,
+    pub items: Arc<Mutex<Vec<String>>>,
+    pub shown: Vec<String>,
+    pub total: usize,
+    pub sel: usize,
+    pub walking: bool,
+    pub warn: Option<String>,
+    cancel: CancellationToken,
+    gen: u64,
+    matching: bool,
+    stale: bool,
+}
+
+impl Drop for Finder {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+pub enum Modal {
+    Help { filter: Edit, scroll: usize },
+    Input { title: String, edit: Edit, purpose: Purpose },
+    Confirm { title: String, lines: Vec<String>, yes: Yes },
+    Compress { names: Vec<PathBuf>, name: Edit, format: usize, level: u8, password: Edit, field: usize },
+    Extract { archives: Vec<PathBuf>, dest: PathBuf, to: ExtractTo, overwrite: bool, password: Edit, field: usize, note: String },
+    GoTo { edit: Edit, items: Vec<String>, sel: Option<usize>, gen: u64 },
+    Find(Finder),
+    Grep(Grep),
+    Text { title: String, text: String, scroll: usize },
+    Exec { path: PathBuf, sel: usize },
+    Drop { items: Vec<PathBuf>, dest: PathBuf, sel: usize, at: Position },
+    Stores(Box<Stores>),
+}
+
+/// Работа, для которой TUI должен на время отдать терминал.
+pub enum Suspend {
+    Command(Vec<String>, PathBuf),
+    Fzf(PathBuf, PathBuf),
+    BulkRename(Vec<PathBuf>, Vec<String>),
+}
+
+/// Отдача файлов на другую машину: очередь запросов, отмена и признак, что данные сейчас идут.
+#[cfg(unix)]
+pub type Serving = (std::sync::mpsc::Sender<i64>, CancellationToken, Arc<std::sync::atomic::AtomicBool>);
+
+#[derive(Default, Clone)]
+pub struct Areas {
+    pub screen: Rect,
+    pub menu: Rect,
+    pub sidebar: Rect,
+    pub side_offset: usize,
+    pub panels: Vec<(usize, Rect)>,
+    pub preview: Rect,
+    pub processes: Rect,
+    pub clipboard: Rect,
+    pub runner: Rect,
+}
+
+pub struct App {
+    pub set: Settings,
+    pub env: Arc<Env>,
+    pub pal: Palette,
+    pub icons: Icons,
+    pub tx: UnboundedSender<Msg>,
+    rt: Handle,
+    pub panels: Vec<Panel>,
+    pub active: usize,
+    next_id: u64,
+    pub focus: Focus,
+    pub standard: Vec<Place>,
+    pub disks: Vec<Place>,
+    pub side: usize,
+    pub tasks: Manager,
+    pub task_sel: usize,
+    pub processes_big: bool,
+    pub clip: Option<Clip>,
+    pub clip_sel: usize,
+    pub clip_open: bool,
+    pub modal: Option<Modal>,
+    pub chord: Vec<Key>,
+    pub status: Option<(String, bool, Instant)>,
+    pub runner: Option<Runner>,
+    pub runner_view: RunnerView,
+    pub areas: Areas,
+    pub preview: Option<Arc<Preview>>,
+    pub preview_key: Option<preview::Key>,
+    pub preview_since: Instant,
+    pub preview_scroll: usize,
+    /// Найденная строка: файл, номер, прокручено ли к ней превью.
+    pub reveal: Option<(PathBuf, usize, bool)>,
+    last_grep: String,
+    page: (PathBuf, usize),
+    preview_cancel: CancellationToken,
+    cache: Vec<(preview::Key, Arc<Preview>)>,
+    dir_sizes: HashMap<PathBuf, (Option<SystemTime>, u64)>,
+    history: Vec<PathBuf>,
+    gen: u64,
+    polling: bool,
+    pub suspend: Option<Suspend>,
+    pub storage: Arc<Storage>,
+    pub stores_gen: u64,
+    /// Обновить список дисков при ближайшем опросе.
+    pub want_disks: bool,
+    /// После системной команды: каталог NFS и подключали ли его; снова открыть окно хранилищ.
+    pub after_nfs: Option<(PathBuf, bool)>,
+    pub after_suspend_stores: bool,
+    /// Данные прямо в терминал (OSC 52).
+    pub raw_out: Vec<u8>,
+    pub drag: Option<Drag>,
+    pub press: Option<Press>,
+    pub press_at: Position,
+    /// Терминал готов принять наши файлы для передачи другой программе.
+    pub dnd_ready: bool,
+    #[cfg(unix)]
+    pub receiving: Option<std::sync::mpsc::Sender<crate::term_input::Packet>>,
+    #[cfg(not(unix))]
+    pub receiving: Option<()>,
+    /// Поток приёма: при выходе он должен успеть убрать за собой.
+    pub receiver: Option<std::thread::JoinHandle<()>>,
+    #[cfg(unix)]
+    pub serving: Option<Serving>,
+    /// Временные каталоги приёма: удаляются, когда их файлы перенесены.
+    pub staging: Vec<(u64, PathBuf)>,
+    pub quit: bool,
+    pub anim: usize,
+}
+
+pub fn to_key(k: &KeyEvent) -> Option<Key> {
+    let m = k.modifiers;
+    let mut key = Key::new(match k.code {
+        KeyCode::Char(c) => Code::Char(c),
+        KeyCode::F(n) => Code::F(n),
+        KeyCode::Up => Code::Up,
+        KeyCode::Down => Code::Down,
+        KeyCode::Left => Code::Left,
+        KeyCode::Right => Code::Right,
+        KeyCode::Enter => Code::Enter,
+        KeyCode::Esc => Code::Esc,
+        KeyCode::Tab | KeyCode::BackTab => Code::Tab,
+        KeyCode::Backspace => Code::Backspace,
+        KeyCode::Delete => Code::Delete,
+        KeyCode::Insert => Code::Insert,
+        KeyCode::Home => Code::Home,
+        KeyCode::End => Code::End,
+        KeyCode::PageUp => Code::PageUp,
+        KeyCode::PageDown => Code::PageDown,
+        _ => return None,
+    });
+    key.ctrl = m.contains(KeyModifiers::CONTROL);
+    key.alt = m.contains(KeyModifiers::ALT);
+    key.shift = m.contains(KeyModifiers::SHIFT) || k.code == KeyCode::BackTab;
+    Some(key)
+}
+
+fn mtime(p: &Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+pub fn expand(s: &str, base: &Path) -> PathBuf {
+    let home = dirs_home();
+    let p = match s.strip_prefix('~') {
+        Some("") => home,
+        Some(r) if r.starts_with(['/', '\\']) => home.join(r.trim_start_matches(['/', '\\'])),
+        _ => base.join(s),
+    };
+    // `a/../b` приводим лексически: путь показывается в заголовке панели
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn dirs_home() -> PathBuf {
+    places::home()
+}
+
+impl App {
+    pub fn new(set: Settings, env: Env, tx: UnboundedSender<Msg>, rt: Handle, start: PathBuf) -> App {
+        let t = tx.clone();
+        let opts = Options {
+            workers: set.config.workers,
+            verify_content: set.config.verify_content,
+            seven_zip: archive::find_7z(&set.config.tools.seven_zip),
+        };
+        let tasks = Manager::new(opts, move |k| {
+            let _ = t.send(Msg::Task(k));
+        });
+        let storage = Arc::new(Storage::new(&set.dir, &set.config.tools.rclone));
+        let mut a = App {
+            pal: env.pal.clone(),
+            icons: env.icons,
+            env: Arc::new(env),
+            set,
+            tx,
+            rt,
+            panels: vec![],
+            active: 0,
+            next_id: 1,
+            focus: Focus::Files,
+            standard: places::standard(),
+            disks: vec![],
+            side: 0,
+            tasks,
+            task_sel: 0,
+            processes_big: false,
+            clip: None,
+            clip_sel: 0,
+            clip_open: true,
+            modal: None,
+            chord: vec![],
+            status: None,
+            runner: None,
+            runner_view: RunnerView::Hidden,
+            areas: Areas::default(),
+            preview: None,
+            preview_key: None,
+            preview_since: Instant::now(),
+            preview_scroll: 0,
+            reveal: None,
+            last_grep: String::new(),
+            page: (PathBuf::new(), 0),
+            preview_cancel: CancellationToken::new(),
+            cache: vec![],
+            dir_sizes: HashMap::new(),
+            history: vec![],
+            gen: 0,
+            polling: false,
+            suspend: None,
+            storage,
+            stores_gen: 0,
+            want_disks: true,
+            after_nfs: None,
+            after_suspend_stores: false,
+            raw_out: vec![],
+            drag: None,
+            press: None,
+            press_at: Position::default(),
+            dnd_ready: false,
+            receiving: None,
+            receiver: None,
+            #[cfg(unix)]
+            serving: None,
+            staging: vec![],
+            quit: false,
+            anim: 0,
+        };
+        a.add_panel(start);
+        a.poll(true);
+        a
+    }
+
+    pub fn bg(&self, f: impl FnOnce(UnboundedSender<Msg>) + Send + 'static) {
+        let tx = self.tx.clone();
+        self.rt.spawn_blocking(move || f(tx));
+    }
+
+    pub fn say(&mut self, s: impl Into<String>) {
+        self.status = Some((s.into(), false, Instant::now()));
+    }
+    pub fn err(&mut self, s: impl Into<String>) {
+        self.status = Some((s.into(), true, Instant::now()));
+    }
+
+    pub fn panel(&self) -> &Panel {
+        &self.panels[self.active]
+    }
+    pub fn pm(&mut self) -> &mut Panel {
+        &mut self.panels[self.active]
+    }
+    pub fn cwd(&self) -> PathBuf {
+        self.panel().path.clone()
+    }
+
+    // ---- панели и каталоги ----
+
+    fn add_panel(&mut self, path: PathBuf) {
+        let c = &self.set.config;
+        let (sort, hidden) = match self.panels.get(self.active) {
+            Some(p) => (p.sort, p.show_hidden),
+            None => (Sort { by: c.sort, invert: false, dirs_first: c.dirs_first }, c.show_hidden),
+        };
+        let p = Panel::new(self.next_id, path.clone(), sort, hidden);
+        self.next_id += 1;
+        self.panels.push(p);
+        self.load(self.panels.len() - 1, path, None);
+    }
+
+    pub fn load(&mut self, i: usize, path: PathBuf, focus: Option<PathBuf>) {
+        let p = &mut self.panels[i];
+        p.cancel.cancel();
+        p.cancel = CancellationToken::new();
+        p.gen += 1;
+        p.loading = true;
+        p.focus = focus;
+        let (id, gen, cancel, sort) = (p.id, p.gen, p.cancel.clone(), p.sort);
+        self.bg(move |tx| {
+            // время — до чтения: изменение во время чтения вызовет ещё одно обновление
+            let t = mtime(&path);
+            let result = entry::read_dir(&path, &cancel).map_err(|e| e.to_string()).map(|mut v| {
+                entry::sort(&mut v, sort);
+                v
+            });
+            if !cancel.is_cancelled() {
+                let _ = tx.send(Msg::Dir { panel: id, gen, path, mtime: t, result });
+            }
+        });
+    }
+
+    pub fn cd(&mut self, path: PathBuf, focus: Option<PathBuf>) {
+        self.load(self.active, path, focus);
+    }
+
+    fn reload_all(&mut self) {
+        for i in 0..self.panels.len() {
+            let (p, f) = (self.panels[i].path.clone(), self.panels[i].focus.clone());
+            if !self.panels[i].loading {
+                self.load(i, p, f);
+            }
+        }
+    }
+
+    fn on_dir(&mut self, id: u64, gen: u64, path: PathBuf, t: Option<SystemTime>, r: Result<Vec<Entry>, String>) {
+        let Some(i) = self.panels.iter().position(|p| p.id == id && p.gen == gen) else { return };
+        let mut v = match r {
+            Ok(v) => v,
+            Err(e) => {
+                self.panels[i].loading = false;
+                self.panels[i].focus = None;
+                self.err(format!("{}: {e}", path.display()));
+                if path == self.panels[i].path {
+                    // каталог удалили снаружи — поднимаемся к ближайшему живому
+                    if let Some(up) = path.ancestors().skip(1).find(|p| p.is_dir()) {
+                        self.load(i, up.into(), None);
+                    }
+                }
+                return;
+            }
+        };
+        for e in v.iter_mut().filter(|e| e.is_dir) {
+            e.size = self.dir_sizes.get(&e.path).filter(|(m, _)| *m == e.mtime).map(|x| x.1);
+        }
+        let p = &mut self.panels[i];
+        if p.sort.by == SortBy::Size {
+            entry::sort(&mut v, p.sort);
+        }
+        p.set_entries(path.clone(), v);
+        p.dir_mtime = t;
+        if self.history.last() != Some(&path) {
+            self.history.retain(|h| *h != path);
+            self.history.push(path);
+        }
+        self.want_sizes(i);
+    }
+
+    /// Размеры каталогов считаются только для сортировки по размеру.
+    fn want_sizes(&mut self, i: usize) {
+        let p = &self.panels[i];
+        // обходить дерево по сети слишком долго
+        if p.sort.by != SortBy::Size || storage::is_remote(&p.path) {
+            return;
+        }
+        let todo: Vec<PathBuf> =
+            p.entries.iter().filter(|e| e.is_dir && !e.is_link && e.size.is_none()).map(|e| e.path.clone()).collect();
+        if todo.is_empty() {
+            return;
+        }
+        let (id, gen, cancel) = (p.id, p.gen, p.cancel.clone());
+        self.bg(move |tx| {
+            let (mut batch, mut last) = (vec![], Instant::now());
+            for d in todo {
+                let Some(n) = entry::dir_size(&d, &cancel) else { return };
+                batch.push((d, n));
+                if last.elapsed() > Duration::from_millis(200) {
+                    let _ = tx.send(Msg::Sizes { panel: id, gen, sizes: std::mem::take(&mut batch) });
+                    last = Instant::now();
+                }
+            }
+            let _ = tx.send(Msg::Sizes { panel: id, gen, sizes: batch });
+        });
+    }
+
+    /// Раз в секунду: не изменились ли открытые каталоги; диски — реже.
+    pub fn poll(&mut self, disks: bool) {
+        if std::mem::replace(&mut self.polling, true) {
+            return; // прошлый опрос ещё идёт, например завис сетевой диск
+        }
+        let v: Vec<_> = self.panels.iter().map(|p| (p.id, p.path.clone(), p.dir_mtime)).collect();
+        let st = self.storage.clone();
+        self.bg(move |tx| {
+            if disks {
+                let mut v = places::disks();
+                v.extend(st.places());
+                let _ = tx.send(Msg::Disks(v));
+            }
+            let ch = v.into_iter().filter(|(_, p, t)| t.is_some() && mtime(p) != *t).map(|x| x.0).collect();
+            let _ = tx.send(Msg::Changed(ch));
+        });
+    }
+
+    /// В системный буфер обмена.
+    pub fn copy_text(&mut self, s: &str, done: &str) {
+        match crate::textsel::to_clipboard(s) {
+            None => self.say(done),
+            Some(seq) => {
+                self.raw_out = seq;
+                self.say(trf!("{done}, если терминал разрешает доступ к буферу обмена (OSC 52)", "{done}, if your terminal allows clipboard access (OSC 52)"));
+            }
+        }
+    }
+
+    // ---- превью ----
+
+    /// Отпустить файл, который сейчас показан.
+    pub fn drop_preview(&mut self) {
+        self.preview_cancel.cancel();
+        self.preview = None;
+        self.preview_key = None;
+    }
+
+    pub fn refresh_preview(&mut self) {
+        let size = (self.areas.preview.width.saturating_sub(2), self.areas.preview.height.saturating_sub(2));
+        let e = match self.focus {
+            _ if size.0 == 0 || size.1 == 0 => None,
+            Focus::Sidebar => self.side_items().get(self.side).map(|(_, p)| (p.path.clone(), None)),
+            _ => self.panel().current().map(|e| (e.path.clone(), e.mtime)),
+        };
+        let Some((path, t)) = e else {
+            self.preview = None;
+            self.preview_key = None;
+            return;
+        };
+        if self.page.0 != path {
+            self.page = (path.clone(), 0);
+        }
+        let key = preview::Key { path, mtime: t, size, page: self.page.1 };
+        if self.preview_key.as_ref() == Some(&key) {
+            return;
+        }
+        if self.preview_key.as_ref().is_none_or(|k| k.path != key.path || k.page != key.page) {
+            self.preview_scroll = 0;
+        }
+        self.preview_cancel.cancel();
+        self.preview_cancel = CancellationToken::new();
+        self.preview_since = Instant::now();
+        self.preview_key = Some(key.clone());
+        if let Some(i) = self.cache.iter().position(|c| c.0 == key) {
+            let c = self.cache.remove(i);
+            self.preview = Some(c.1.clone());
+            self.cache.push(c);
+            return;
+        }
+        let (env, cancel, tx) = (self.env.clone(), self.preview_cancel.clone(), self.tx.clone());
+        let rt = self.rt.clone();
+        self.rt.spawn(async move {
+            // при быстрой прокрутке промежуточные файлы не читаем
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            if cancel.is_cancelled() {
+                return;
+            }
+            rt.spawn_blocking(move || {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| preview::build(&key, &env, &cancel)))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("{}", tr!("файл не удалось разобрать", "could not parse the file"))));
+                if !cancel.is_cancelled() {
+                    let _ = tx.send(Msg::Preview { key, result: r.map_err(|e| format!("{e:#}")) });
+                }
+            });
+        });
+    }
+
+    fn on_preview(&mut self, key: preview::Key, r: Result<Preview, String>) {
+        if self.preview_key.as_ref() != Some(&key) {
+            return;
+        }
+        let p = Arc::new(r.unwrap_or_else(|e| Preview { lines: vec![preview::clean(&e).into()], image: None, pages: None, cost: 0 }));
+        self.preview = Some(p.clone());
+        self.cache.push((key, p));
+        let cap = self.set.config.preview_cache_mb << 20;
+        while self.cache.len() > 1 && self.cache.iter().map(|c| c.1.cost).sum::<usize>() > cap {
+            self.cache.remove(0);
+        }
+    }
+
+    pub fn scroll_preview(&mut self, down: bool) {
+        let Some(p) = self.preview.clone() else { return };
+        if let Some(n) = p.pages {
+            let now = self.page.1;
+            self.page.1 = if down { (now + 1).min(n.saturating_sub(1)) } else { now.saturating_sub(1) };
+            return;
+        }
+        let step = (self.areas.preview.height as usize / 2).max(1);
+        let max = p.lines.len().saturating_sub(self.areas.preview.height.saturating_sub(2) as usize);
+        self.preview_scroll = if down { (self.preview_scroll + step).min(max) } else { self.preview_scroll.saturating_sub(step) };
+    }
+
+    // ---- сообщения ----
+
+    pub fn on_msg(&mut self, m: Msg) {
+        match m {
+            Msg::Input(e) => self.on_event(e),
+            Msg::Dir { panel, gen, path, mtime, result } => self.on_dir(panel, gen, path, mtime, result),
+            Msg::Sizes { panel, gen, sizes } => {
+                let Some(p) = self.panels.iter_mut().find(|p| p.id == panel && p.gen == gen) else { return };
+                let map: HashMap<PathBuf, u64> = sizes.into_iter().collect();
+                for e in &mut p.entries {
+                    if let Some(n) = map.get(&e.path) {
+                        e.size = Some(*n);
+                        self.dir_sizes.insert(e.path.clone(), (e.mtime, *n));
+                    }
+                }
+                if p.sort.by == SortBy::Size {
+                    p.resort();
+                }
+            }
+            Msg::Changed(ids) => {
+                self.polling = false;
+                for i in 0..self.panels.len() {
+                    if ids.contains(&self.panels[i].id) && !self.panels[i].loading {
+                        self.load(i, self.panels[i].path.clone(), None);
+                    }
+                }
+            }
+            Msg::Preview { key, result } => self.on_preview(key, result),
+            Msg::Task(t) => self.on_task(t),
+            Msg::Disks(d) => {
+                self.disks = d;
+                self.side = self.side.min(self.side_items().len().saturating_sub(1));
+            }
+            Msg::Store(gen, d) => self.on_store(gen, d),
+            Msg::ClipSize(gen, n) => {
+                if let Some(c) = self.clip.as_mut().filter(|c| c.gen == gen) {
+                    c.size = Some(n);
+                }
+            }
+            Msg::Suggest(g, v) => {
+                if let Some(Modal::GoTo { items, sel, gen, .. }) = &mut self.modal {
+                    if *gen == g {
+                        *items = v;
+                        *sel = None;
+                    }
+                }
+            }
+            Msg::Walked(g, done) => {
+                if let Some(Modal::Find(f)) = &mut self.modal {
+                    if f.gen == g {
+                        f.walking = !done;
+                        f.stale = true;
+                    }
+                }
+                self.rematch();
+            }
+            Msg::Hits(g, h) => self.on_hits(g, h),
+            Msg::HitsDone(g, note) => {
+                self.on_hits(g, vec![]);
+                if let Some(Modal::Grep(x)) = self.modal.as_mut() {
+                    if x.gen == g {
+                        x.busy = false;
+                        x.note = note;
+                    }
+                }
+            }
+            Msg::Matched(g, total, v) => {
+                if let Some(Modal::Find(f)) = &mut self.modal {
+                    if f.gen == g {
+                        f.matching = false;
+                        f.total = total;
+                        f.shown = v;
+                        f.sel = f.sel.min(f.shown.len().saturating_sub(1));
+                    }
+                }
+                self.rematch();
+            }
+            Msg::Did(r) => match r {
+                Ok(f) => {
+                    let p = self.cwd();
+                    self.cd(p, f);
+                }
+                Err(e) => {
+                    self.err(e);
+                    self.reload_all();
+                }
+            },
+            Msg::Launch(p, l) => self.launch(p, l),
+            Msg::Say(s) => {
+                if self.receiving.is_some() {
+                    self.say(s);
+                }
+            }
+            Msg::Dropped { dest, items, staging } => self.on_dropped(dest, items, staging),
+            Msg::TypePaths(v) => self.paths_to_terminal(v),
+            Msg::AskReceive(names, reply) => self.ask_receive(names, reply),
+            #[cfg(unix)]
+            Msg::DropFailed(e) if e == crate::dnd::CANCELLED => {
+                self.receiving = None;
+                self.say(tr!("приём файлов отменён", "receiving files cancelled"));
+            }
+            Msg::DropFailed(e) => {
+                // после Esc причина известна
+                if self.receiving.take().is_some() {
+                    self.err(e);
+                }
+                self.reload_all();
+            }
+            #[cfg(unix)]
+            Msg::Dnd(p) => self.on_dnd(p),
+            Msg::Wake => {
+                if self.runner.as_ref().is_some_and(|r| !r.is_alive()) {
+                    let r = self.runner.take().expect("checked");
+                    if self.focus == Focus::Runner {
+                        self.focus = Focus::Files;
+                    }
+                    // вывод программы оставляем на экране, оболочку после exit закрываем
+                    if r.keep_after_exit() {
+                        self.runner = Some(r);
+                        self.say(tr!("программа завершилась; ` закрывает окно", "the program has exited; ` closes the window"));
+                    } else {
+                        self.runner_view = RunnerView::Hidden;
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_task(&mut self, t: Arc<Task>) {
+        if !t.active() {
+            if let Some(i) = self.staging.iter().position(|s| s.0 == t.id) {
+                let dir = self.staging.remove(i).1;
+                self.bg(move |_| {
+                    let _ = std::fs::remove_dir_all(dir);
+                });
+            }
+        }
+        match t.status() {
+            Status::Failed(e) => {
+                if let Some((arc, dest, to, overwrite)) = t.archive.clone().filter(|_| archive::needs_password(&e)) {
+                    if self.modal.is_none() {
+                        self.modal = Some(Modal::Extract {
+                            archives: vec![arc],
+                            dest,
+                            to,
+                            overwrite,
+                            password: Edit::default(),
+                            field: 2,
+                            note: tr!("нужен верный пароль", "the correct password is required").into(),
+                        });
+                        self.reload_all();
+                        return;
+                    }
+                }
+                let first = e.lines().next().unwrap_or("").to_string();
+                self.err(format!("{}: {first}", t.title));
+            }
+            Status::Running | Status::Queued => return,
+            _ => {}
+        }
+        self.reload_all();
+    }
+
+    // ---- ввод ----
+
+    fn on_event(&mut self, e: Event) {
+        match e {
+            Event::Key(k) if k.kind != KeyEventKind::Release => {
+                if let Some(k) = to_key(&k) {
+                    self.on_key(k);
+                }
+            }
+            Event::Mouse(m) => self.on_mouse(m),
+            Event::Paste(s) => self.on_paste(&s),
+            _ => {}
+        }
+    }
+
+    fn on_paste(&mut self, s: &str) {
+        if self.modal.is_some() {
+            if let Some(e) = self.modal.as_mut().and_then(modal_edit) {
+                e.insert(s);
+                self.modal_changed();
+            }
+        } else if self.focus == Focus::Runner {
+            if let Some(r) = &self.runner {
+                r.paste(s);
+            }
+        }
+        // вне полей ввода текст игнорируем: иначе он сработал бы как набор команд
+    }
+
+    fn on_key(&mut self, raw: Key) {
+        let k = raw.normalized();
+        if k.code == Code::Esc && self.modal.is_none() && self.cancel_drag() {
+            return;
+        }
+        if self.modal.is_some() {
+            self.modal_key(raw, k);
+            return;
+        }
+        if self.focus == Focus::Runner {
+            match self.set.keymap.step(&[k]) {
+                Step::Run(Action::LeaveRunner) => self.focus = Focus::Files,
+                _ => {
+                    if let Some(r) = &self.runner {
+                        r.key(raw);
+                    }
+                }
+            }
+            return;
+        }
+        if !self.chord.is_empty() && k.code == Code::Esc {
+            self.chord.clear();
+            return;
+        }
+        self.chord.push(k);
+        match self.set.keymap.step(&self.chord) {
+            Step::Run(a) => {
+                self.chord.clear();
+                self.status = None;
+                self.act(a);
+            }
+            Step::Pending => {}
+            Step::Miss => self.chord.clear(),
+        }
+    }
+
+    // ---- боковая панель ----
+
+    pub fn side_items(&self) -> Vec<(Section, Place)> {
+        let pin = |p: &PathBuf| Place {
+            name: p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned()),
+            path: p.clone(),
+            space: None,
+        };
+        let s = self.standard.iter().cloned().map(|p| (Section::Standard, p));
+        let pins = self.set.pins.pins.iter().map(|p| (Section::Pinned, pin(p)));
+        let d = self.disks.iter().cloned().map(|p| (Section::Disks, p));
+        s.chain(pins).chain(d).collect()
+    }
+
+    /// Строки боковой панели: `None` — заголовок секции.
+    pub fn side_rows(&self) -> Vec<Option<usize>> {
+        let (s, p, d) = (self.standard.len(), self.set.pins.pins.len(), self.disks.len());
+        let mut v: Vec<Option<usize>> = (0..s).map(Some).collect();
+        v.push(None);
+        v.extend((s..s + p).map(Some));
+        v.push(None);
+        v.extend((s + p..s + p + d).map(Some));
+        v
+    }
+
+    fn save_pins(&mut self) {
+        if let Err(e) = easy_tui_core::config::save_pins(&self.set.dir, &self.set.pins) {
+            self.err(trf!("закреплённые не сохранены: {e:#}", "pinned folders were not saved: {e:#}"));
+        }
+    }
+
+    /// Действия, у которых в служебных окнах свой смысл. `true` — обработано.
+    fn act_in_window(&mut self, a: Action) -> bool {
+        let list = |sel: &mut usize, n: usize| -> bool {
+            let last = n.saturating_sub(1);
+            *sel = match a {
+                Action::Up => sel.saturating_sub(1),
+                Action::Down => (*sel + 1).min(last),
+                Action::Top => 0,
+                Action::Bottom => last,
+                _ => return false,
+            };
+            true
+        };
+        match self.focus {
+            Focus::Files | Focus::Runner => return false,
+            Focus::Sidebar => {
+                let items = self.side_items();
+                if list(&mut self.side, items.len()) {
+                    return true;
+                }
+                let cur = items.get(self.side).cloned();
+                let first_pin = self.standard.len();
+                match a {
+                    Action::Open | Action::EnterDir => {
+                        if let Some((_, p)) = cur {
+                            self.focus = Focus::Files;
+                            self.cd(p.path, None);
+                        }
+                    }
+                    Action::Trash | Action::Pin | Action::Delete => {
+                        if let Some((Section::Pinned, p)) = cur {
+                            self.set.pins.toggle(&p.path);
+                            self.save_pins();
+                            self.side = self.side.min(self.side_items().len().saturating_sub(1));
+                        } else {
+                            self.say(tr!("открепить можно только элементы Pinned", "only Pinned items can be unpinned"));
+                        }
+                    }
+                    Action::PreviewDown | Action::PreviewUp => {
+                        if let Some((Section::Pinned, _)) = cur {
+                            self.side = first_pin + self.set.pins.shift(self.side - first_pin, a == Action::PreviewDown);
+                            self.save_pins();
+                        }
+                    }
+                    Action::Cancel | Action::FocusSidebar => self.focus = Focus::Files,
+                    _ => return false,
+                }
+            }
+            Focus::Processes => {
+                if list(&mut self.task_sel, self.tasks.tasks.len()) {
+                    return true;
+                }
+                let cur = self.tasks.tasks.get(self.task_sel).cloned();
+                match a {
+                    Action::Open | Action::EnterDir => {
+                        if let Some(t) = cur {
+                            let text = match t.status() {
+                                Status::Failed(e) => e,
+                                _ => trf!("{:.0}%, прошло {} с", "{:.0}%, {} s elapsed", t.ratio() * 100.0, t.elapsed().as_secs()),
+                            };
+                            self.modal = Some(Modal::Text { title: t.title.clone(), text, scroll: 0 });
+                        }
+                    }
+                    Action::Trash => {
+                        if let Some(t) = cur {
+                            if t.active() {
+                                t.cancel.cancel();
+                            } else {
+                                self.tasks.tasks.retain(|x| x.id != t.id);
+                            }
+                        }
+                    }
+                    Action::Delete => self.tasks.clear_finished(),
+                    Action::FocusProcesses => self.processes_big = !self.processes_big,
+                    Action::Cancel => {
+                        self.focus = Focus::Files;
+                        self.processes_big = false;
+                    }
+                    _ => return false,
+                }
+                self.task_sel = self.task_sel.min(self.tasks.tasks.len().saturating_sub(1));
+            }
+            Focus::Clipboard => {
+                let n = self.clip.as_ref().map_or(0, |c| c.items.len());
+                if list(&mut self.clip_sel, n) {
+                    return true;
+                }
+                match a {
+                    Action::Trash => {
+                        if let Some(c) = self.clip.as_mut().filter(|_| self.clip_sel < n) {
+                            c.items.remove(self.clip_sel);
+                            let (v, cut) = (std::mem::take(&mut c.items), c.cut);
+                            self.set_clip(v, cut);
+                        }
+                    }
+                    Action::Delete => self.clip = None,
+                    Action::FocusClipboard => {
+                        self.clip_open = false;
+                        self.focus = Focus::Files;
+                    }
+                    Action::Cancel => self.focus = Focus::Files,
+                    _ => return false,
+                }
+                self.clip_sel = self.clip_sel.min(self.clip.as_ref().map_or(0, |c| c.items.len()).saturating_sub(1));
+            }
+        }
+        // в служебных окнах клавиши файловых операций не должны задеть файлы за ними
+        true
+    }
+
+    fn set_clip(&mut self, items: Vec<PathBuf>, cut: bool) {
+        if items.is_empty() {
+            self.clip = None;
+            return;
+        }
+        self.gen += 1;
+        let gen = self.gen;
+        let v = items.clone();
+        self.bg(move |tx| {
+            let c = CancellationToken::new();
+            let size = |p: &PathBuf| match std::fs::symlink_metadata(p) {
+                Ok(m) if m.is_dir() => entry::dir_size(p, &c).unwrap_or(0),
+                Ok(m) => m.len(),
+                Err(_) => 0,
+            };
+            let _ = tx.send(Msg::ClipSize(gen, v.iter().map(size).sum()));
+        });
+        self.clip = Some(Clip { items, cut, size: None, gen });
+    }
+
+    // ---- действия ----
+
+    pub fn act(&mut self, a: Action) {
+        if self.act_in_window(a) {
+            return;
+        }
+        // операции с файлами относятся к панели; фокус на окне справа их не запускает
+        let files_only = matches!(
+            info(a).category,
+            "Файловые операции" | "Выделение" | "Архивы" | "Поиск и сортировка" | "Навигация"
+        ) && a != Action::Cancel;
+        if files_only && self.focus != Focus::Files {
+            return;
+        }
+        let clear = self.set.config.clear_selection_on_move;
+        let page = self.areas.panels.iter().find(|p| p.0 == self.active).map_or(10, |p| p.1.height.saturating_sub(3).max(1)) as isize;
+        match a {
+            Action::Up => self.pm().by(-1, clear),
+            Action::Down => self.pm().by(1, clear),
+            Action::PageUp => self.pm().by(-page, clear),
+            Action::PageDown => self.pm().by(page, clear),
+            Action::Top => self.pm().go(0, clear),
+            Action::Bottom => self.pm().go(usize::MAX, clear),
+            Action::Parent => {
+                let p = self.cwd();
+                if let Some(up) = p.parent() {
+                    self.cd(up.into(), Some(p.clone()));
+                }
+            }
+            Action::EnterDir | Action::Open => {
+                let Some(e) = self.panel().current().cloned() else { return };
+                if e.is_dir {
+                    self.cd(e.path, None);
+                } else if a == Action::Open || self.set.config.enter_opens_files {
+                    let (cfg, open) = (self.set.config.clone(), self.set.open.clone());
+                    self.bg(move |tx| {
+                        let l = opener::plan(&e, &cfg, &open);
+                        let _ = tx.send(Msg::Launch(e.path, l));
+                    });
+                }
+            }
+            Action::NewPanel => {
+                let p = self.cwd();
+                self.add_panel(p);
+                if self.set.config.focus_new_panel {
+                    self.active = self.panels.len() - 1;
+                    self.focus = Focus::Files;
+                }
+            }
+            Action::NextPanel | Action::PrevPanel => {
+                let n = self.panels.len();
+                self.active = if a == Action::NextPanel { (self.active + 1) % n } else { (self.active + n - 1) % n };
+                self.focus = Focus::Files;
+            }
+            Action::ClosePanel => {
+                if self.panels.len() > 1 {
+                    let p = self.panels.remove(self.active);
+                    p.cancel.cancel();
+                    self.active = self.active.min(self.panels.len() - 1);
+                } else {
+                    self.say(tr!("это последняя панель; выход — q", "this is the last panel; press q to quit"));
+                }
+            }
+            Action::FocusSidebar => self.focus = Focus::Sidebar,
+            Action::FocusClipboard => {
+                self.clip_open = true;
+                self.focus = Focus::Clipboard;
+            }
+            Action::FocusProcesses => self.focus = Focus::Processes,
+            Action::ToggleRunner => self.toggle_runner(),
+            Action::ZoomRunner => {
+                self.runner_view = match self.runner_view {
+                    RunnerView::Full => RunnerView::Split,
+                    _ => RunnerView::Full,
+                };
+                self.focus_runner();
+            }
+            Action::LeaveRunner => {}
+            Action::PreviewDown => self.scroll_preview(true),
+            Action::PreviewUp => self.scroll_preview(false),
+            Action::Cut | Action::Copy => {
+                let v = self.panel().targets();
+                if !v.is_empty() {
+                    let n = v.len();
+                    self.set_clip(v, a == Action::Cut);
+                    self.pm().sel.clear();
+                    self.say(format!("{}: {n}", if a == Action::Cut { tr!("вырезано", "cut") } else { tr!("скопировано", "copied") }));
+                }
+            }
+            Action::PasteOver | Action::PasteNew => {
+                let Some(c) = &self.clip else {
+                    self.say(tr!("буфер пуст", "the clipboard is empty"));
+                    return;
+                };
+                let policy = if a == Action::PasteOver { Conflict::Overwrite } else { Conflict::Rename };
+                let job = Job::Paste { items: c.items.clone(), dest: self.panel().path.clone(), cut: c.cut, policy };
+                if c.cut {
+                    self.clip = None;
+                }
+                self.submit(job);
+            }
+            Action::Create => self.input(tr!("Создать: файл или каталог/", "New: file or folder/"), Edit::default(), Purpose::Create),
+            Action::Rename => {
+                let v = self.panel().targets();
+                match v.as_slice() {
+                    [] => {}
+                    [p] => {
+                        let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        if p.file_name().and_then(|n| n.to_str()).is_none() {
+                            self.err(tr!("имя не в UTF-8: переименуйте файл в терминале", "the name is not UTF-8: rename the file in a terminal"));
+                            return;
+                        }
+                        let (stem, _) = easy_tui_core::naming::split_name(&name, p.is_dir());
+                        let n = stem.chars().count();
+                        self.input(tr!("Переименовать", "Rename"), Edit::selected(&name, n), Purpose::Rename(p.clone()));
+                    }
+                    _ => match opener::editor(&self.set.open) {
+                        Some(e) => self.suspend = Some(Suspend::BulkRename(v, e)),
+                        None => self.err(tr!("для пакетного переименования нужен редактор ($EDITOR)", "bulk rename needs an editor ($EDITOR)")),
+                    },
+                }
+            }
+            Action::Trash | Action::Delete => {
+                let v = self.panel().targets();
+                if v.is_empty() {
+                    return;
+                }
+                let remote = v.iter().any(|p| storage::is_remote(p));
+                if a == Action::Trash && !remote && !self.set.config.confirm_trash {
+                    self.pm().sel.clear();
+                    self.submit(Job::Trash(v));
+                    return;
+                }
+                let lines = v.iter().map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
+                let (title, yes) = if remote {
+                    (trf!("Удалить из хранилища, объектов: {} (корзины здесь нет)", "Delete from storage, items: {} (there is no trash here)", v.len()), Yes::Delete(v))
+                } else if a == Action::Delete {
+                    (trf!("Удалить навсегда, объектов: {}", "Delete permanently, items: {}", v.len()), Yes::Delete(v))
+                } else {
+                    (trf!("В корзину, объектов: {}", "Move to trash, items: {}", v.len()), Yes::Trash(v))
+                };
+                self.modal = Some(Modal::Confirm { title, lines, yes });
+            }
+            Action::CopyPath => {
+                let v: Vec<String> = self.panel().targets().iter().map(|p| p.display().to_string()).collect();
+                self.copy_text(&v.join("\n"), tr!("путь скопирован", "path copied"));
+            }
+            Action::SelectAll => {
+                let hidden = self.set.config.select_all_hidden;
+                let p = self.pm();
+                let v: Vec<PathBuf> =
+                    p.view.iter().map(|i| &p.entries[*i]).filter(|e| hidden || !e.hidden).map(|e| e.path.clone()).collect();
+                p.sel.select_all(v);
+            }
+            Action::ExtendUp => self.pm().extend(-1),
+            Action::ExtendDown => self.pm().extend(1),
+            Action::SkipUp => self.pm().skip(-1),
+            Action::SkipDown => self.pm().skip(1),
+            Action::Toggle => {
+                let p = self.pm();
+                if let Some(path) = p.current().map(|e| e.path.clone()) {
+                    p.sel.toggle(&path);
+                    p.skip(1);
+                }
+            }
+            Action::Cancel => {
+                self.focus = Focus::Files;
+                let p = self.pm();
+                if !p.filter.is_empty() || !p.search.is_empty() {
+                    p.filter.clear();
+                    p.search.clear();
+                    p.rebuild();
+                } else {
+                    p.sel.clear();
+                }
+            }
+            Action::Fzf => {
+                let base = self.cwd();
+                match proc::first(&self.set.config.tools.fzf, &["fzf"]) {
+                    Some(bin) => self.suspend = Some(Suspend::Fzf(bin, base)),
+                    None => self.finder(base),
+                }
+            }
+            Action::ContentSearch => self.open_grep(),
+            Action::Filter => {
+                let e = Edit::new(&self.panel().filter);
+                self.input("filter", e, Purpose::Filter);
+            }
+            Action::Search => {
+                let c = self.panel().cursor;
+                self.pm().search.clear();
+                self.input("search", Edit::default(), Purpose::Search(c));
+            }
+            Action::SearchNext | Action::SearchPrev => {
+                if !self.pm().find(a == Action::SearchPrev, false) {
+                    self.say(tr!("совпадений нет; поиск — /", "no matches; press / to search"));
+                }
+            }
+            Action::SortMtime => self.sort(SortBy::Mtime),
+            Action::SortCtime => self.sort(SortBy::Ctime),
+            Action::SortSize => self.sort(SortBy::Size),
+            Action::SortName => self.sort(SortBy::Name),
+            Action::Compress => {
+                let names = self.panel().targets();
+                let Some(first) = names.first() else { return };
+                let base = if names.len() == 1 { first.as_path() } else { self.panel().path.as_path() };
+                let base = base.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let stem = if names.len() == 1 { archive::stem(&base).to_string() } else { base };
+                let stem = if stem.is_empty() { "archive".into() } else { stem };
+                self.modal =
+                    Some(Modal::Compress { names, name: Edit::new(&stem), format: 0, level: 5, password: Edit::default(), field: 0 });
+            }
+            Action::Extract => {
+                let v = self.panel().targets();
+                let ok = |p: &PathBuf| archive::is_archive(&p.file_name().unwrap_or_default().to_string_lossy());
+                if v.is_empty() || !v.iter().all(ok) {
+                    self.err(tr!("выберите архивы для распаковки", "select archives to extract"));
+                    return;
+                }
+                self.modal = Some(Modal::Extract {
+                    archives: v,
+                    dest: self.cwd(),
+                    to: ExtractTo::Subdir,
+                    overwrite: false,
+                    password: Edit::default(),
+                    field: 0,
+                    note: String::new(),
+                });
+            }
+            Action::GoHome => self.cd(dirs_home(), None),
+            Action::GoDownloads => {
+                let p = dirs::download_dir().unwrap_or_else(|| dirs_home().join("Downloads"));
+                if p.is_dir() {
+                    self.cd(p, None);
+                } else {
+                    self.err(trf!("каталога {} нет", "folder {} does not exist", p.display()));
+                }
+            }
+            Action::GoStorage => self.open_stores(),
+            Action::GoConfig => {
+                let c = &self.set.config.config_dir;
+                let p = if !c.is_empty() { expand(c, &dirs_home()) } else { easy_tui_core::config::go_config_dir() };
+                self.cd(p, None);
+            }
+            Action::GoTo => {
+                self.modal = Some(Modal::GoTo { edit: Edit::default(), items: vec![], sel: None, gen: 0 });
+                self.modal_changed();
+            }
+            Action::FollowLink => match self.panel().current().filter(|e| e.is_link).map(|e| std::fs::canonicalize(&e.path)) {
+                Some(Ok(t)) => match t.parent() {
+                    Some(d) => self.cd(d.into(), Some(t.clone())),
+                    None => self.cd(t, None),
+                },
+                Some(Err(_)) => self.err(tr!("ссылка битая", "broken link")),
+                None => self.say(tr!("под курсором не симлинк", "not a symlink")),
+            },
+            Action::Pin => {
+                let p = self.cwd();
+                let on = self.set.pins.toggle(&p);
+                self.save_pins();
+                self.side = self.side.min(self.side_items().len().saturating_sub(1));
+                self.say(if on { tr!("закреплено", "pinned") } else { tr!("откреплено", "unpinned") });
+            }
+            Action::ToggleHidden => {
+                let p = self.pm();
+                p.show_hidden = !p.show_hidden;
+                if !p.show_hidden {
+                    // скрытое не должно остаться выделенным незаметно
+                    let hidden: std::collections::HashSet<PathBuf> =
+                        p.entries.iter().filter(|e| e.hidden).map(|e| e.path.clone()).collect();
+                    p.sel.retain(|x| !hidden.contains(x));
+                }
+                p.rebuild();
+            }
+            Action::Refresh => {
+                self.dir_sizes.clear();
+                self.cache.clear();
+                self.preview_key = None;
+                self.reload_all();
+                self.poll(true);
+            }
+            Action::Help => self.modal = Some(Modal::Help { filter: Edit::default(), scroll: 0 }),
+            Action::Quit => {
+                let n = self.tasks.active();
+                let up = self.storage.uploads();
+                if n == 0 && up > 0 {
+                    let lines = vec![tr!("Они сохранены на этом компьютере и дойдут,", "They are saved on this computer and will be uploaded").into(), tr!("когда вы снова подключите хранилище.", "when you connect this storage again.").into()];
+                    let title = trf!("Выйти, не дождавшись выгрузки файлов: {up}", "Quit with files still uploading: {up}");
+                    self.modal = Some(Modal::Confirm { title, lines, yes: Yes::Quit });
+                } else if n == 0 {
+                    self.quit = true;
+                } else {
+                    let lines = self.tasks.tasks.iter().filter(|t| t.active()).map(|t| t.title.clone()).collect();
+                    self.modal = Some(Modal::Confirm { title: trf!("Прервать операции ({n}) и выйти", "Cancel operations ({n}) and quit"), lines, yes: Yes::Quit });
+                }
+            }
+        }
+    }
+
+    pub fn submit(&mut self, j: Job) -> Arc<Task> {
+        let t = self.tasks.submit(j);
+        if self.focus != Focus::Processes {
+            self.task_sel = self.tasks.tasks.len() - 1;
+        }
+        t
+    }
+
+    fn input(&mut self, title: &str, edit: Edit, purpose: Purpose) {
+        self.modal = Some(Modal::Input { title: title.into(), edit, purpose });
+    }
+
+    fn sort(&mut self, by: SortBy) {
+        let inv = self.set.config.sort_repeat_inverts;
+        let i = self.active;
+        let p = self.pm();
+        p.sort.invert = inv && p.sort.by == by && !p.sort.invert;
+        p.sort.by = by;
+        p.resort();
+        self.want_sizes(i);
+    }
+
+    // ---- встроенный терминал ----
+
+    fn runner_size(&self) -> (u16, u16) {
+        let r = self.areas.runner;
+        if r.width > 2 { (r.height - 2, r.width - 2) } else { (24, 80) }
+    }
+
+    fn start_runner(&mut self, argv: Vec<String>, cwd: PathBuf, shell: bool) -> bool {
+        let tx = self.tx.clone();
+        let wake = move || {
+            let _ = tx.send(Msg::Wake);
+        };
+        match Runner::spawn(&argv, &cwd, self.runner_size(), shell, wake) {
+            Ok(r) => {
+                self.runner = Some(r);
+                true
+            }
+            Err(e) => {
+                self.runner_view = RunnerView::Hidden;
+                self.err(trf!("терминал: {e:#}", "terminal: {e:#}"));
+                false
+            }
+        }
+    }
+
+    fn focus_runner(&mut self) {
+        let cwd = self.cwd();
+        if self.runner.as_ref().is_none_or(|r| !r.is_alive()) {
+            let sh = default_shell(&self.set.config.shell);
+            if !self.start_runner(sh, cwd, true) {
+                return;
+            }
+        } else if self.set.config.terminal_sync_cwd {
+            if let Some(r) = &mut self.runner {
+                r.sync_cwd(&cwd);
+            }
+        }
+        self.focus = Focus::Runner;
+    }
+
+    fn toggle_runner(&mut self) {
+        if self.runner.as_ref().is_some_and(|r| !r.is_alive()) {
+            self.runner = None;
+            self.runner_view = RunnerView::Hidden;
+        } else if self.runner_view == RunnerView::Hidden {
+            self.runner_view = RunnerView::Split;
+            self.focus_runner();
+        } else {
+            self.runner_view = RunnerView::Hidden; // процесс продолжает работать
+        }
+    }
+
+    fn launch(&mut self, path: PathBuf, l: Launch) {
+        let cwd = path.parent().map_or_else(|| self.cwd(), Path::to_path_buf);
+        match l {
+            Launch::Fail(e) => self.err(e),
+            Launch::AskExec => self.modal = Some(Modal::Exec { path, sel: 0 }),
+            Launch::Run(RunMode::Detach, v) => match opener::detach(&v, &cwd) {
+                Ok(()) => self.say(trf!("открыто: {}", "opened: {}", v[0])),
+                Err(e) => self.err(format!("{}: {e}", v[0])),
+            },
+            Launch::Run(RunMode::Suspend, v) => self.suspend = Some(Suspend::Command(v, cwd)),
+            Launch::Run(RunMode::Terminal, v) => {
+                if self.runner.as_ref().is_some_and(|r| r.is_alive()) {
+                    // занятый терминал не отбираем: команда уходит в его оболочку, если она свободна
+                    let line = v.iter().map(|a| crate::runner::quote(a)).collect::<Vec<_>>().join(" ");
+                    if !self.runner.as_ref().is_some_and(|r| r.run_line(&line)) {
+                        self.err(tr!("встроенный терминал занят другой программой", "the built-in terminal is busy with another program"));
+                        return;
+                    }
+                } else if !self.start_runner(v, cwd, false) {
+                    return;
+                }
+                if self.runner_view == RunnerView::Hidden {
+                    self.runner_view = RunnerView::Split;
+                }
+                self.focus = Focus::Runner;
+            }
+        }
+    }
+
+    // ---- поиск по дереву ----
+
+    /// `query` — искать файлы с таким содержимым; иначе все пути под `base`.
+    fn finder(&mut self, base: PathBuf) {
+        self.gen += 1;
+        let gen = self.gen;
+        let items = Arc::new(Mutex::new(Vec::new()));
+        let cancel = CancellationToken::new();
+        let (title, warn) = (tr!("Поиск", "Search").into(), Some(tr!("fzf не найден — работает встроенный поиск", "fzf not found, using the built-in search").to_string()));
+        self.modal = Some(Modal::Find(Finder {
+            title,
+            edit: Edit::default(),
+            base: base.clone(),
+            items: items.clone(),
+            shown: vec![],
+            total: 0,
+            sel: 0,
+            walking: true,
+            warn,
+            cancel: cancel.clone(),
+            gen,
+            matching: false,
+            stale: false,
+        }));
+        self.bg(move |tx| {
+            let mut last = Instant::now();
+            walk(&base, &cancel, |p| {
+                let mut v = items.lock().unwrap();
+                v.push(p);
+                let full = v.len() >= 500_000;
+                drop(v);
+                if last.elapsed() > Duration::from_millis(150) {
+                    last = Instant::now();
+                    let _ = tx.send(Msg::Walked(gen, false));
+                }
+                !full
+            });
+            let _ = tx.send(Msg::Walked(gen, true));
+        });
+    }
+
+    /// Окно поиска текста. Прошлый запрос подставлен и выделен: можно продолжить или сразу печатать новый.
+    fn open_grep(&mut self) {
+        let n = self.last_grep.chars().count();
+        self.modal = Some(Modal::Grep(Grep {
+            edit: Edit::selected(&self.last_grep, n),
+            base: self.cwd(),
+            hits: vec![],
+            sel: 0,
+            busy: false,
+            note: None,
+            files: Default::default(),
+            old: false,
+            cancel: CancellationToken::new(),
+            gen: 0,
+        }));
+        self.start_grep(Duration::ZERO);
+    }
+
+    /// Начинает поиск заново. Пауза нужна, чтобы не искать на каждую букву.
+    fn start_grep(&mut self, pause: Duration) {
+        self.gen += 1;
+        let gen = self.gen;
+        let Some(Modal::Grep(g)) = &mut self.modal else { return };
+        g.cancel.cancel();
+        g.gen = gen;
+        g.note = None;
+        g.old = true;
+        let q = g.edit.get();
+        self.last_grep = q.clone();
+        g.busy = !q.is_empty();
+        if q.is_empty() {
+            g.hits.clear();
+            return;
+        }
+        g.cancel = CancellationToken::new();
+        g.files = Default::default();
+        let (base, cancel, files, tx) = (g.base.clone(), g.cancel.clone(), g.files.clone(), self.tx.clone());
+        let rt = self.rt.clone();
+        self.rt.spawn(async move {
+            tokio::time::sleep(pause).await;
+            if cancel.is_cancelled() {
+                return;
+            }
+            rt.spawn_blocking(move || {
+                let note = crate::search::run(&base, &q, &cancel, &files, &|h| {
+                    let _ = tx.send(Msg::Hits(gen, h));
+                });
+                let _ = tx.send(Msg::HitsDone(gen, note));
+            });
+        });
+    }
+
+    fn on_hits(&mut self, gen: u64, h: Vec<Hit>) {
+        let Some(Modal::Grep(g)) = &mut self.modal else { return };
+        if g.gen != gen {
+            return;
+        }
+        if std::mem::take(&mut g.old) {
+            g.hits.clear();
+            g.sel = 0;
+        }
+        g.hits.extend(h);
+    }
+
+    fn rematch(&mut self) {
+        let Some(Modal::Find(f)) = &mut self.modal else { return };
+        if f.matching || !f.stale {
+            return;
+        }
+        f.matching = true;
+        f.stale = false;
+        let (items, q, gen) = (f.items.clone(), f.edit.get(), f.gen);
+        self.bg(move |tx| {
+            use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+            use nucleo_matcher::{Config, Matcher, Utf32Str};
+            let v = items.lock().unwrap();
+            let mut m = Matcher::new(Config::DEFAULT.match_paths());
+            let pat = Pattern::parse(&q, CaseMatching::Smart, Normalization::Smart);
+            let mut buf = Vec::new();
+            let mut hits: Vec<(u32, &String)> =
+                v.iter().filter_map(|s| pat.score(Utf32Str::new(s, &mut buf), &mut m).map(|n| (n, s))).collect();
+            let total = hits.len();
+            hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.len().cmp(&b.1.len())));
+            let top = hits.into_iter().take(200).map(|h| h.1.clone()).collect();
+            let _ = tx.send(Msg::Matched(gen, total, top));
+        });
+    }
+
+    /// Переход к найденному: каталог — войти, файл — встать на него.
+    pub fn jump(&mut self, p: PathBuf) {
+        self.focus = Focus::Files;
+        if p.is_dir() {
+            self.cd(p, None);
+        } else if let Some(d) = p.parent() {
+            if self.panel().current().is_none_or(|e| e.path != p) && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
+                self.pm().show_hidden = true;
+            }
+            self.cd(d.into(), Some(p.clone()));
+        }
+    }
+
+    // ---- диалоги ----
+
+    /// Текст в диалоге изменился: обновить живой фильтр, поиск или подсказки.
+    fn modal_changed(&mut self) {
+        match &mut self.modal {
+            Some(Modal::Input { edit, purpose: Purpose::Filter, .. }) => {
+                let s = edit.get();
+                let p = &mut self.panels[self.active];
+                p.filter = s;
+                p.rebuild();
+            }
+            Some(Modal::Input { edit, purpose: Purpose::Search(from), .. }) => {
+                let p = &mut self.panels[self.active];
+                p.search = edit.get();
+                p.cursor = *from;
+                p.find(false, true);
+            }
+            Some(Modal::Grep(_)) => self.start_grep(Duration::from_millis(150)),
+            Some(Modal::Find(f)) => {
+                f.stale = true;
+                f.sel = 0;
+                self.rematch();
+            }
+            Some(Modal::Help { scroll, .. }) => *scroll = 0,
+            Some(Modal::GoTo { edit, gen, .. }) => {
+                self.gen += 1;
+                *gen = self.gen;
+                let (s, g, base) = (edit.get(), self.gen, self.panels[self.active].path.clone());
+                let hist: Vec<PathBuf> = self.history.iter().rev().take(200).cloned().collect();
+                self.bg(move |tx| {
+                    let _ = tx.send(Msg::Suggest(g, suggest(&s, &base, &hist)));
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn modal_key(&mut self, raw: Key, k: Key) {
+        let Some(mut m) = self.modal.take() else { return };
+        if let Modal::Stores(w) = &mut m {
+            if self.stores_key(w, raw, k) {
+                self.modal = Some(m);
+            }
+            return;
+        }
+        if k.code == Code::Esc {
+            match m {
+                Modal::Input { purpose: Purpose::Filter, .. } => {
+                    self.pm().filter.clear();
+                    self.pm().rebuild();
+                }
+                Modal::Input { purpose: Purpose::Search(from), .. } => {
+                    self.pm().search.clear();
+                    self.pm().cursor = from;
+                }
+                _ => {}
+            }
+            return;
+        }
+        let enter = k.code == Code::Enter;
+        let mut changed = false;
+        match &mut m {
+            Modal::Stores(_) => {} // обработано выше
+            Modal::Help { filter, scroll } => match k.code {
+                Code::Up => *scroll = scroll.saturating_sub(1),
+                Code::Down => *scroll += 1,
+                Code::PageUp => *scroll = scroll.saturating_sub(10),
+                Code::PageDown => *scroll += 10,
+                Code::F(1) | Code::Enter => return,
+                _ => changed = filter.key(raw),
+            },
+            Modal::Text { scroll, .. } => match k.code {
+                Code::Up | Code::Char('k') => *scroll = scroll.saturating_sub(1),
+                Code::Down | Code::Char('j') => *scroll += 1,
+                Code::Enter | Code::Char('q') => return,
+                _ => {}
+            },
+            Modal::Confirm { .. } => {
+                if enter || k.code == Code::Char('y') {
+                    if let Modal::Confirm { yes, .. } = m {
+                        self.confirmed(yes);
+                    }
+                    return;
+                }
+                if k.code == Code::Char('n') || k.code == Code::Char('q') {
+                    return;
+                }
+            }
+            Modal::Exec { path, sel } => match k.code {
+                Code::Up | Code::Char('k') => *sel = (*sel + 2) % 3,
+                Code::Down | Code::Char('j') | Code::Tab => *sel = (*sel + 1) % 3,
+                Code::Enter => {
+                    let p = path.display().to_string();
+                    let l = match sel {
+                        0 => Launch::Run(RunMode::Terminal, vec![p]),
+                        1 => Launch::Run(RunMode::Suspend, vec![p]),
+                        _ => match opener::editor(&self.set.open) {
+                            Some(mut v) => {
+                                v.push(p);
+                                Launch::Run(RunMode::Suspend, v)
+                            }
+                            None => Launch::Fail(tr!("редактор не найден", "no editor found").into()),
+                        },
+                    };
+                    self.launch(path.clone(), l);
+                    return;
+                }
+                _ => {}
+            },
+            Modal::Drop { sel, .. } => {
+                match k.code {
+                    Code::Up | Code::Char('k') => *sel = (*sel + 2) % 3,
+                    Code::Down | Code::Char('j') | Code::Tab => *sel = (*sel + 1) % 3,
+                    _ => {}
+                }
+                let pick = match k.code {
+                    Code::Enter => Some(*sel),
+                    Code::Char('m') => Some(0),
+                    Code::Char('c') => Some(1),
+                    _ => None,
+                };
+                if let Some(i) = pick {
+                    if let Modal::Drop { items, dest, .. } = m {
+                        self.choose_drop(items, dest, i);
+                    }
+                    return;
+                }
+            }
+            Modal::Input { edit, purpose, .. } => {
+                if enter {
+                    let s = edit.get();
+                    if let Modal::Input { purpose, .. } = m {
+                        self.entered(s, purpose);
+                    }
+                    return;
+                }
+                // список под живым фильтром можно листать, не закрывая поле
+                if matches!(purpose, Purpose::Filter) && matches!(k.code, Code::Up | Code::Down) {
+                    self.pm().by(if k.code == Code::Up { -1 } else { 1 }, false);
+                } else {
+                    changed = edit.key(raw);
+                }
+            }
+            Modal::Compress { names, name, format, level, password, field } => {
+                let n = archive::FORMATS.len();
+                match k.code {
+                    Code::Tab | Code::Down if !(k.code == Code::Tab && k.shift) => *field = (*field + 1) % 4,
+                    Code::Tab | Code::Up => *field = (*field + 3) % 4,
+                    Code::Left if *field == 1 => *format = (*format + n - 1) % n,
+                    Code::Right if *field == 1 => *format = (*format + 1) % n,
+                    Code::Left if *field == 2 => *level = level.saturating_sub(1),
+                    Code::Right if *field == 2 => *level = (*level + 1).min(9),
+                    Code::Enter => {
+                        let f = archive::FORMATS[*format];
+                        let out = format!("{}.{f}", name.get());
+                        if !rename::valid_name(&out) || name.text.is_empty() {
+                            self.err(tr!("недопустимое имя архива", "invalid archive name"));
+                        } else {
+                            let pw = password.get();
+                            let job = Job::Compress(Compress {
+                                dir: names[0].parent().unwrap_or(Path::new("/")).into(),
+                                names: names.iter().filter_map(|p| p.file_name()).map(|n| n.to_os_string()).collect(),
+                                out_name: out,
+                                format: f.into(),
+                                level: *level,
+                                password: (!pw.is_empty()).then_some(pw),
+                            });
+                            self.pm().sel.clear();
+                            self.submit(job);
+                            return;
+                        }
+                    }
+                    _ if *field == 0 => changed = name.key(raw),
+                    _ if *field == 3 => changed = password.key(raw),
+                    _ => {}
+                }
+            }
+            Modal::Extract { archives, dest, to, overwrite, password, field, .. } => match k.code {
+                Code::Tab | Code::Down if !(k.code == Code::Tab && k.shift) => *field = (*field + 1) % 3,
+                Code::Tab | Code::Up => *field = (*field + 2) % 3,
+                Code::Left | Code::Right | Code::Char(' ') if *field == 0 => {
+                    *to = if *to == ExtractTo::Here { ExtractTo::Subdir } else { ExtractTo::Here };
+                }
+                Code::Left | Code::Right | Code::Char(' ') if *field == 1 => *overwrite = !*overwrite,
+                Code::Enter => {
+                    let pw = password.get();
+                    for a in std::mem::take(archives) {
+                        let password = (!pw.is_empty()).then(|| pw.clone());
+                        self.submit(Job::Extract(Extract { archive: a, dest: dest.clone(), to: *to, overwrite: *overwrite, password }));
+                    }
+                    self.pm().sel.clear();
+                    return;
+                }
+                _ if *field == 2 => changed = password.key(raw),
+                _ => {}
+            },
+            Modal::GoTo { edit, items, sel, .. } => match k.code {
+                Code::Down => *sel = Some(sel.map_or(0, |s| (s + 1).min(items.len().saturating_sub(1)))),
+                Code::Up => *sel = sel.and_then(|s| s.checked_sub(1)),
+                Code::Tab => {
+                    if let Some(s) = items.get(sel.unwrap_or(0)) {
+                        *edit = Edit::new(&format!("{}/", s.trim_end_matches('/')));
+                        changed = true;
+                    }
+                }
+                Code::Enter => {
+                    let s = sel.and_then(|i| items.get(i).cloned()).unwrap_or_else(|| edit.get());
+                    if !s.is_empty() {
+                        let p = expand(&s, &self.panel().path);
+                        self.jump(p);
+                    }
+                    return;
+                }
+                _ => changed = edit.key(raw),
+            },
+            Modal::Grep(g) => {
+                let last = g.hits.len().saturating_sub(1);
+                match k.code {
+                    Code::Down => g.sel = (g.sel + 1).min(last),
+                    Code::Up => g.sel = g.sel.saturating_sub(1),
+                    Code::PageDown => g.sel = (g.sel + 10).min(last),
+                    Code::PageUp => g.sel = g.sel.saturating_sub(10),
+                    Code::Enter => {
+                        // пока новый запрос ничего не нашёл, под курсором строка от прежнего
+                        if let Some(h) = g.hits.get(g.sel).filter(|_| !g.old) {
+                            let p = g.base.join(&h.path);
+                            self.reveal = Some((p.clone(), h.line, false));
+                            self.jump(p);
+                            return;
+                        }
+                    }
+                    _ => {
+                        let was = g.edit.get();
+                        g.edit.key(raw);
+                        changed = g.edit.get() != was;
+                    }
+                }
+            }
+            Modal::Find(f) => match k.code {
+                Code::Down => f.sel = (f.sel + 1).min(f.shown.len().saturating_sub(1)),
+                Code::Up => f.sel = f.sel.saturating_sub(1),
+                Code::PageDown => f.sel = (f.sel + 10).min(f.shown.len().saturating_sub(1)),
+                Code::PageUp => f.sel = f.sel.saturating_sub(10),
+                Code::Enter => {
+                    if let Some(s) = f.shown.get(f.sel) {
+                        let p = f.base.join(s);
+                        self.jump(p);
+                    }
+                    return;
+                }
+                _ => changed = f.edit.key(raw),
+            },
+        }
+        self.modal = Some(m);
+        if changed {
+            self.modal_changed();
+        }
+    }
+
+    fn confirmed(&mut self, y: Yes) {
+        match y {
+            Yes::Delete(v) => {
+                self.pm().sel.clear();
+                self.submit(Job::Delete(v));
+            }
+            Yes::Trash(v) => {
+                self.pm().sel.clear();
+                self.submit(Job::Trash(v));
+            }
+            Yes::Quit => self.quit = true,
+            Yes::Forget(name, nfs) => self.forget_store(name, nfs),
+            Yes::Receive(tx) => {
+                let _ = tx.send(true);
+            }
+        }
+    }
+
+    fn entered(&mut self, s: String, purpose: Purpose) {
+        match purpose {
+            Purpose::Filter => {}
+            Purpose::Search(_) => {
+                if !s.is_empty() && !self.pm().find(false, true) {
+                    self.say(tr!("совпадений нет", "no matches"));
+                }
+            }
+            Purpose::Create => {
+                let dir = self.cwd();
+                self.bg(move |tx| {
+                    let _ = tx.send(Msg::Did(create(&dir, &s).map(Some).map_err(|e| format!("{e:#}"))));
+                });
+            }
+            Purpose::Rename(from) => {
+                if !rename::valid_name(&s) {
+                    self.err(trf!("недопустимое имя «{s}»", "invalid name “{s}”"));
+                    return;
+                }
+                self.pm().sel.clear();
+                self.bg(move |tx| {
+                    let to = from.with_file_name(&s);
+                    let r = rename::rename_one(&from, &to).map(|_| Some(to)).map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(Msg::Did(r));
+                });
+            }
+        }
+    }
+
+    pub fn after_suspend(&mut self, r: Result<Option<PathBuf>, String>) {
+        match r {
+            Ok(Some(p)) => self.jump(p),
+            Ok(None) => self.reload_all(),
+            Err(e) => {
+                self.err(e);
+                self.reload_all();
+            }
+        }
+        self.preview_key = None;
+    }
+
+    /// Нужна ли частая перерисовка.
+    pub fn animating(&self) -> bool {
+        self.tasks.active() > 0
+            || self.preview_since.elapsed() < Duration::from_millis(400)
+            || matches!(&self.modal, Some(Modal::Find(f)) if f.walking)
+            || matches!(&self.modal, Some(Modal::Grep(g)) if g.busy)
+    }
+
+    pub fn shutdown(&mut self) {
+        self.preview_cancel.cancel();
+        for p in &self.panels {
+            p.cancel.cancel();
+        }
+        self.modal = None;
+        self.receiving = None;
+        if let Some(t) = self.receiver.take() {
+            let until = Instant::now() + Duration::from_secs(3);
+            while !t.is_finished() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        self.tasks.shutdown(Duration::from_secs(5));
+        for (_, d) in self.staging.drain(..) {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        self.runner = None;
+        self.storage.shutdown();
+    }
+
+    pub fn take_dirty(&self) {
+        if let Some(r) = &self.runner {
+            r.dirty.store(false, Ordering::Release);
+        }
+    }
+
+    pub fn is_cut(&self, p: &Path) -> bool {
+        self.clip.as_ref().is_some_and(|c| c.cut && c.items.iter().any(|x| x == p))
+    }
+
+    /// Превью в точности для текущего файла уже готово.
+    pub fn preview_ready(&self) -> bool {
+        self.preview_key.as_ref().is_some_and(|k| self.cache.iter().any(|c| c.0 == *k))
+    }
+
+    /// Какая картинка будет на экране в следующем кадре.
+    pub fn visible_image(&self) -> Option<u64> {
+        let covered = self.modal.is_some() || self.runner_view == RunnerView::Full;
+        self.preview.as_ref().filter(|_| !covered).and_then(|p| p.image.as_ref()).map(|i| i.id)
+    }
+
+    pub fn image_needs_clear(&self) -> bool {
+        use ratatui_image::picker::ProtocolType::{Iterm2, Sixel};
+        self.env.picker.as_ref().is_some_and(|p| matches!(p.protocol_type(), Sixel | Iterm2))
+    }
+}
+
+fn modal_edit(m: &mut Modal) -> Option<&mut Edit> {
+    match m {
+        Modal::Help { filter, .. } => Some(filter),
+        Modal::Input { edit, .. } | Modal::GoTo { edit, .. } => Some(edit),
+        Modal::Compress { name, password, field, .. } => match field {
+            0 => Some(name),
+            3 => Some(password),
+            _ => None,
+        },
+        Modal::Extract { password, field: 2, .. } => Some(password),
+        Modal::Find(f) => Some(&mut f.edit),
+        Modal::Grep(g) => Some(&mut g.edit),
+        Modal::Stores(w) if w.busy.is_none() => w.form.get_mut(w.field),
+        _ => None,
+    }
+}
+
+/// Создаёт файл или, если имя кончается на `/`, каталог. Промежуточные каталоги — тоже.
+pub fn create(dir: &Path, s: &str) -> anyhow::Result<PathBuf> {
+    use std::path::Component;
+    let is_dir = s.ends_with('/') || (cfg!(windows) && s.ends_with('\\'));
+    let rel = Path::new(s);
+    if rel.components().next().is_none() || !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+        anyhow::bail!("{}", trf!("недопустимое имя «{s}»", "invalid name “{s}”"));
+    }
+    let p = dir.join(rel);
+    if p.symlink_metadata().is_ok() {
+        anyhow::bail!("{}", trf!("«{s}» уже существует", "“{s}” already exists"));
+    }
+    if is_dir {
+        std::fs::create_dir_all(&p)?;
+    } else {
+        std::fs::create_dir_all(p.parent().unwrap_or(dir))?;
+        std::fs::OpenOptions::new().write(true).create_new(true).open(&p)?;
+    }
+    // встать нужно на то, что видно в текущей панели
+    Ok(dir.join(rel.components().next().expect("not empty")))
+}
+
+/// Обход дерева в ширину; `f` возвращает `false`, чтобы остановиться.
+pub fn walk(base: &Path, cancel: &CancellationToken, mut f: impl FnMut(String) -> bool) {
+    let mut q = std::collections::VecDeque::from([base.to_path_buf()]);
+    while let Some(d) = q.pop_front() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let p = e.path();
+            if let Ok(r) = p.strip_prefix(base) {
+                if !f(r.to_string_lossy().into_owned()) {
+                    return;
+                }
+            }
+            // каталоги систем контроля версий только засоряют поиск
+            if e.file_type().is_ok_and(|t| t.is_dir()) && e.file_name() != ".git" {
+                q.push_back(p);
+            }
+        }
+    }
+}
+
+/// Подсказки `g space`: подкаталоги набранного пути, затем подходящая история.
+fn suggest(s: &str, base: &Path, hist: &[PathBuf]) -> Vec<String> {
+    let cut = s.rfind('/').map_or(0, |i| i + 1);
+    let (head, tail) = s.split_at(cut);
+    let dir = if head.is_empty() { base.to_path_buf() } else { expand(head, base) };
+    let low = tail.to_lowercase();
+    let mut v: Vec<String> = Vec::new();
+    if s != "~" {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.to_lowercase().starts_with(&low) && (low.starts_with('.') || !n.starts_with('.')) && e.path().is_dir() {
+                v.push(format!("{head}{n}"));
+            }
+        }
+    }
+    v.sort_by(|a, b| entry::natural_cmp(a, b));
+    v.truncate(100);
+    let ls = s.to_lowercase();
+    v.extend(hist.iter().map(|p| p.display().to_string()).filter(|p| p.to_lowercase().contains(&ls)).take(20));
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_checks_names() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(create(d.path(), "a/b/").unwrap(), d.path().join("a"));
+        assert!(d.path().join("a/b").is_dir());
+        create(d.path(), "f.txt").unwrap();
+        for bad in ["", "/etc/x", "../x", "f.txt", "a/"] {
+            assert!(create(d.path(), bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn paths_and_suggestions() {
+        assert_eq!(expand("../x/./y", Path::new("/a/b")), Path::new("/a/x/y"));
+        assert_eq!(expand("/z", Path::new("/a")), Path::new("/z"));
+        let d = tempfile::tempdir().unwrap();
+        for n in ["src", "srv", ".hid", "x"] {
+            std::fs::create_dir(d.path().join(n)).unwrap();
+        }
+        assert_eq!(suggest("s", d.path(), &[]), ["src", "srv"]);
+        assert_eq!(suggest(".", d.path(), &[]), [".hid"]);
+        assert_eq!(suggest("zz", d.path(), &["/var/zz".into()]), ["/var/zz"]);
+    }
+}

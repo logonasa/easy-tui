@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=easy-tui
+GenericName=File Manager
+GenericName[ru]=Файловый менеджер
+Comment=Terminal file manager with previews
+Comment[ru]=Файловый менеджер в терминале с предпросмотром
+Exec=easy-tui
+Icon=easy-tui
+Terminal=true
+Categories=System;FileTools;FileManager;ConsoleOnly;

@@ -1,0 +1,20 @@
+# Gruvbox Dark. Другие палитры кладите в themes/<имя>.toml и укажите theme = "<имя>" в config.toml.
+bg = "#282828"
+panel = "#1d2021"
+panel_alt = "#32302f"
+cursor = "#3c3836"
+fg = "#ebdbb2"
+muted = "#928374"
+border = "#504945"
+
+yellow = "#fabd2f"
+orange = "#fe8019"
+green = "#b8bb26"
+blue = "#83a598"
+aqua = "#8ec07c"
+purple = "#d3869b"
+red = "#fb4934"
+
+gradient_border = true                       # градиент на рамке активной панели
+border_gradient = ["#fabd2f", "#fe8019"]
+progress_gradient = ["#83a598", "#b8bb26"]   # полосы в Processes

@@ -8,16 +8,29 @@ one its build recipe (with patches) and the original source archives named in th
 Every download is checked against its checksum. Needs zstd.
 """
 import concurrent.futures as futures
-import glob, hashlib, io, json, os, re, subprocess, sys, tarfile, time, urllib.request, zipfile
+import glob, hashlib, http.client, io, json, os, re, subprocess, sys, tarfile, time, urllib.request, zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CACHE = os.path.join(ROOT, "target", "packages", "sources")
 COPYLEFT = re.compile(r"GPL|MPL")
 
 
-def fetch(url, algorithm, digest):
+def mirrors(url):
+    """Other places with the same file: some sites refuse the servers of GitHub Actions."""
+    name = os.path.basename(url)
+    folder = hashlib.blake2b(name.encode()).hexdigest()[:2]
+    found = [f"https://distfiles.gentoo.org/distfiles/{folder}/{name}"]
+    if m := re.match(r"https?://(?:ftp\.gnu\.org/pub/gnu|gmplib\.org/download)/(.+)", url):
+        found.insert(0, f"https://ftpmirror.gnu.org/gnu/{m[1]}")
+    return found
+
+
+def fetch(urls, algorithm, digest):
+    """Tries every address in turn; the checksum decides whether the file is the right one."""
     path = os.path.join(CACHE, digest)
-    for attempt in range(4):
+    errors = {}
+    for attempt in range(3 * len(urls)):
+        url = urls[attempt % len(urls)]
         try:
             if not os.path.exists(path):
                 req = urllib.request.Request(url, headers={"User-Agent": "curl/8"})
@@ -29,11 +42,11 @@ def fetch(url, algorithm, digest):
                 if hashlib.file_digest(f, algorithm).hexdigest() == digest:
                     return path
             os.remove(path)
-            error = "checksum mismatch"
-        except OSError as e:
-            error = e
-        time.sleep(3 * (attempt + 1))
-    raise SystemExit(f"cannot download {url}: {error}")
+            errors[url] = "checksum mismatch"
+        except (OSError, http.client.HTTPException) as e:
+            errors[url] = e
+        time.sleep(1 + 3 * (attempt // len(urls)))
+    raise RuntimeError("\n".join(f"cannot download {u}: {e}" for u, e in errors.items()))
 
 
 def info(path):
@@ -81,7 +94,7 @@ def sources(recipe):
 
 def package(item):
     url, md5 = item
-    files = info(fetch(url, "md5", md5))
+    files = info(fetch([url], "md5", md5))
     index = json.loads(files["info/index.json"])
     if not COPYLEFT.search(index.get("license") or ""):
         return None
@@ -102,7 +115,11 @@ def main(out):
         missing = [name for name, _, _, src in packages if not src]
         if missing:
             raise SystemExit(f"no source address in the recipe: {', '.join(missing)}")
-        paths = dict(zip(archives, pool.map(lambda s: fetch(archives[s][0], "sha256", s), archives)))
+        jobs = {s: pool.submit(fetch, urls + mirrors(urls[0]), "sha256", s) for s, urls in archives.items()}
+        failed = [str(job.exception()) for job in jobs.values() if job.exception()]
+        if failed:
+            raise SystemExit("\n".join(failed))
+        paths = {s: job.result() for s, job in jobs.items()}
 
     def add(tar, name, size, stream):
         entry = tarfile.TarInfo(name)

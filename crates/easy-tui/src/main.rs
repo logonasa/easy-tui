@@ -30,7 +30,7 @@ use crossterm::event::{
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
-use crossterm::{cursor, execute};
+use crossterm::{cursor, execute, style};
 use easy_tui_core::config;
 use easy_tui_core::{archive, proc, rename, CancellationToken};
 use ratatui::backend::CrosstermBackend;
@@ -178,7 +178,8 @@ fn enter() -> io::Result<()> {
     ENTERED.store(true, Ordering::Relaxed);
     terminal::enable_raw_mode()?;
     let mut o = io::stdout();
-    execute!(o, EnterAlternateScreen, EnableBracketedPaste)?;
+    // прежний заголовок окна запоминает терминал (22;0t) и возвращает при выходе (23;0t)
+    execute!(o, style::Print("\x1b[22;0t"), terminal::SetTitle("easy-tui"), EnterAlternateScreen, EnableBracketedPaste)?;
     if MOUSE.load(Ordering::Relaxed) {
         execute!(o, EnableMouseCapture)?;
     }
@@ -210,7 +211,7 @@ fn leave() {
     if MOUSE.load(Ordering::Relaxed) {
         let _ = execute!(o, DisableMouseCapture);
     }
-    let _ = execute!(o, DisableBracketedPaste, LeaveAlternateScreen, cursor::Show);
+    let _ = execute!(o, DisableBracketedPaste, LeaveAlternateScreen, cursor::Show, style::Print("\x1b[23;0t"));
     let _ = terminal::disable_raw_mode();
 }
 

@@ -152,6 +152,8 @@ build() {
   ln -s /Applications "$stage/Applications"
   hdiutil create -quiet -ov -fs HFS+ -format UDZO -imagekey zlib-level=9 -volname "easy-tui $VERSION" -srcfolder "$stage" "$out"
   hdiutil verify -quiet "$out"
+  # иначе macOS найдёт здесь вторую копию приложения и может открыть её вместо установленной
+  rm -rf "$stage"
   if [ "$SIGN_ID" != - ]; then
     codesign --force --timestamp --sign "$SIGN_ID" "$out"
   fi

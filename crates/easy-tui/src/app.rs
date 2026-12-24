@@ -97,6 +97,8 @@ pub struct Clip {
     pub items: Vec<PathBuf>,
     pub cut: bool,
     pub size: Option<u64>,
+    /// Что положено в системный буфер: по этому тексту узнаётся вставка файлов в Windows.
+    text: String,
     gen: u64,
 }
 
@@ -904,8 +906,13 @@ impl App {
             if let Some(r) = &self.runner {
                 r.paste(s);
             }
+        } else if self.focus == Focus::Files && self.clip.as_ref().is_some_and(|c| same_text(&c.text, s)) {
+            self.chord.clear();
+            self.act(Action::PasteOver);
+        } else {
+            // вне полей ввода текст игнорируем: иначе он сработал бы как набор команд
+            self.say(tr!("в буфере обмена текст, а не файлы easy-tui; файлы вставляет p", "the clipboard holds text, not easy-tui files; p pastes files"));
         }
-        // вне полей ввода текст игнорируем: иначе он сработал бы как набор команд
     }
 
     fn on_key(&mut self, raw: Key) {
@@ -1102,7 +1109,8 @@ impl App {
             };
             let _ = tx.send(Msg::ClipSize(gen, v.iter().map(size).sum()));
         });
-        self.clip = Some(Clip { items, cut, size: None, gen });
+        let text = clip_text(&items);
+        self.clip = Some(Clip { items, cut, size: None, text, gen });
     }
 
     // ---- действия ----
@@ -1190,6 +1198,11 @@ impl App {
                 if !v.is_empty() {
                     let n = v.len();
                     self.set_clip(v, a == Action::Cut);
+                    // Ctrl+V в Windows нажимает терминал: он пришлёт этот текст обратно
+                    if cfg!(windows) {
+                        let s = self.clip.as_ref().map(|c| c.text.clone()).unwrap_or_default();
+                        self.raw_out = crate::textsel::to_clipboard(&s).unwrap_or_default();
+                    }
                     self.pm().sel.clear();
                     self.say(format!("{}: {n}", if a == Action::Cut { tr!("вырезано", "cut") } else { tr!("скопировано", "copied") }));
                 }
@@ -2052,6 +2065,19 @@ impl App {
     }
 }
 
+/// Пути одной строкой: о вставке нескольких строк и длинного текста терминал переспрашивает.
+fn clip_text(v: &[PathBuf]) -> String {
+    let quote = |p: &PathBuf| format!("\"{}\"", p.display());
+    let all = v.iter().map(quote).collect::<Vec<_>>().join(" ");
+    if all.len() < 4000 { all } else { v.first().map(quote).unwrap_or_default() }
+}
+
+/// Терминал и буфер могут добавить метку Юникода или убрать пробелы по краям.
+fn same_text(a: &str, b: &str) -> bool {
+    let clean = |s: &str| s.chars().filter(|c| !c.is_control() && *c != '\u{feff}').collect::<String>().trim().to_string();
+    !clean(a).is_empty() && clean(a) == clean(b)
+}
+
 fn modal_edit(m: &mut Modal) -> Option<&mut Edit> {
     match m {
         Modal::Help { filter, .. } => Some(filter),
@@ -2148,6 +2174,14 @@ mod tests {
         for bad in ["", "/etc/x", "../x", "f.txt", "a/"] {
             assert!(create(d.path(), bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn own_files_are_recognized_in_pasted_text() {
+        let v: Vec<PathBuf> = vec!["/a/мой файл".into(), "/b".into()];
+        let t = clip_text(&v);
+        assert!(same_text(&t, &format!("\u{feff}{t}\r\n")) && !same_text(&t, "/b") && !same_text("", ""));
+        assert!(clip_text(&vec![PathBuf::from("/длинный путь"); 1000]).len() < 100);
     }
 
     #[test]

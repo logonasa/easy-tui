@@ -2,6 +2,8 @@ mod app;
 #[cfg(any(target_os = "macos", windows, test))]
 #[allow(dead_code)] // у каждой системы своя часть
 mod bundle;
+#[cfg(any(windows, test))]
+mod burst;
 #[cfg(unix)]
 mod dnd;
 mod drag;
@@ -338,8 +340,14 @@ fn spawn_input(tx: tokio::sync::mpsc::UnboundedSender<Msg>) -> Arc<Gate> {
             match event::poll(Duration::from_millis(80)) {
                 Ok(true) => match event::read() {
                     Ok(e) => {
-                        if tx.send(Msg::Input(e)).is_err() {
-                            return;
+                        #[cfg(windows)]
+                        let all = burst::collect(e, |d| if event::poll(d).unwrap_or(false) { event::read().ok() } else { None });
+                        #[cfg(not(windows))]
+                        let all = [e];
+                        for e in all {
+                            if tx.send(Msg::Input(e)).is_err() {
+                                return;
+                            }
                         }
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(20)),

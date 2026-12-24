@@ -167,6 +167,7 @@ On your own computer this works in any terminal (Linux needs `wl-copy`, `xclip` 
 
 ### Good to know
 
+- **On Windows the terminal handles `Ctrl+v` itself,** so `Ctrl+c` and `Ctrl+x` put the paths of the selected files on the system clipboard, and easy-tui recognizes them when you paste. Any other pasted text never runs commands.
 - **`Ctrl+v` merges folders:** files with the same name are replaced, the others stay.
 - When moving between disks, the original is removed only after the size of the copy is checked; `verify_content = true` compares the bytes.
 - Zip passwords are ASCII only, a limitation of 7-Zip. Use 7z for anything else.

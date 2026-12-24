@@ -23,6 +23,7 @@ enter_opens_files = false    # l and → open files too, not only folders
 select_all_hidden = true     # Ctrl+a includes hidden files when they are shown
 clear_selection_on_move = true  # plain movement clears the selection (Space marks stay)
 confirm_trash = false        # D always asks
+git_status = true            # branch and changed files in git repositories
 
 workers = 2                  # file operations at the same time
 verify_content = false       # when moving between disks compare contents, not only sizes

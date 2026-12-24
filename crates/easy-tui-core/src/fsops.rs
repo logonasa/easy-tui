@@ -3,6 +3,7 @@
 //! Файл сначала пишется во временный сосед, затем атомарно встаёт на место: обрыв или
 //! нехватка места не портят файл, который собирались заменить.
 use crate::trf;
+use crate::undo::{self, Step};
 use crate::naming::{reserve, unique_path};
 use crate::CancellationToken;
 use anyhow::{bail, Context, Result};
@@ -23,6 +24,8 @@ pub struct Ctx<'a> {
     pub progress: &'a Progress,
     /// Побайтово сверять копию при переносе между дисками (иначе — только размер).
     pub verify_content: bool,
+    /// Сюда операция записывает, что можно отменить.
+    pub undo: &'a std::sync::Mutex<Vec<Step>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,7 +263,7 @@ fn transfer_inner(src: &Path, dst: &Path, cut: bool, by_rename: bool, ctx: &Ctx,
     Ok(())
 }
 
-fn finish(errs: Vec<String>) -> Result<()> {
+pub(crate) fn finish(errs: Vec<String>) -> Result<()> {
     match errs.len() {
         0 => Ok(()),
         1 => bail!("{}", errs[0]),
@@ -311,7 +314,12 @@ pub fn paste(items: &[PathBuf], dest: &Path, cut: bool, policy: Conflict, ctx: &
             let fresh = policy == Conflict::Rename || onto_itself;
             let dst = if fresh { reserve(dest, name, is_dir).with_context(|| label(dest))? } else { plain };
             let before = errs.len();
+            // слияние с существующим каталогом и замену файла вернуть назад нельзя
+            let undoable = cut && (fresh || fs::symlink_metadata(&dst).is_err());
             let r = transfer(src, &dst, cut, by_rename, ctx, &mut errs);
+            if undoable && r.is_ok() && errs.len() == before {
+                ctx.undo.lock().unwrap().push(Step::Moved { from: src.clone(), to: dst.clone() });
+            }
             if fresh && (r.is_err() || errs.len() > before) {
                 // убираем пустую заготовку, но не частично перенесённые данные
                 if is_dir {
@@ -334,6 +342,33 @@ pub fn paste(items: &[PathBuf], dest: &Path, cut: bool, policy: Conflict, ctx: &
     }
     finish(errs)?;
     Ok(out)
+}
+
+/// Перемещение на заранее известное свободное место.
+pub(crate) fn move_to(src: &Path, dst: &Path, ctx: &Ctx) -> Result<()> {
+    let mut errs = Vec::new();
+    let by_rename = same_device(src, dst.parent().unwrap_or(dst));
+    transfer(src, dst, true, by_rename, ctx, &mut errs)?;
+    finish(errs)
+}
+
+/// Копирует пары «откуда, куда» с заменой: синхронизация папок.
+pub fn copy_pairs(pairs: &[(PathBuf, PathBuf)], ctx: &Ctx) -> Result<Vec<PathBuf>> {
+    let mut total = 0;
+    for (src, _) in pairs {
+        match weigh(src, ctx) {
+            Ok(n) => total += n,
+            Err(e) if ctx.cancel.is_cancelled() => return Err(e),
+            Err(_) => {}
+        }
+    }
+    ctx.progress.total.store(total, Relaxed);
+    let mut errs = Vec::new();
+    for (src, dst) in pairs {
+        transfer(src, dst, false, false, ctx, &mut errs)?;
+    }
+    finish(errs)?;
+    Ok(pairs.iter().map(|p| p.1.clone()).collect())
 }
 
 fn remove_tree(p: &Path, ctx: &Ctx, errs: &mut Vec<String>) -> Result<()> {
@@ -400,8 +435,10 @@ pub fn trash(items: &[PathBuf], ctx: &Ctx) -> Result<()> {
     let mut errs = Vec::new();
     for p in items {
         ctx.check()?;
-        if let Err(e) = ::trash::delete(p) {
-            errs.push(trf!("{}: не удалось переместить в корзину: {e}", "{}: could not move to trash: {e}", label(p)));
+        let since = undo::now();
+        match undo::to_trash(p) {
+            Ok(at) => ctx.undo.lock().unwrap().push(Step::Trashed { was: p.clone(), at, since }),
+            Err(e) => errs.push(trf!("{}: не удалось переместить в корзину: {e}", "{}: could not move to trash: {e}", label(p))),
         }
         ctx.add(1);
     }

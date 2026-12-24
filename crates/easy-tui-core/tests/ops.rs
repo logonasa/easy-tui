@@ -275,10 +275,45 @@ fn trash_keeps_file_restorable() {
     }
     let home = PathBuf::from(std::env::var_os("EASY_TUI_TRASH_CHILD").unwrap());
     let f = home.join("в корзину.txt");
+    put(&f, "old");
+    let mut m0 = manager();
+    assert_eq!(wait(&m0.submit(Job::Trash(vec![f.clone()]))), Status::Done);
+    std::thread::sleep(Duration::from_millis(1100)); // корзина хранит время в секундах
     put(&f, "data");
     let mut m = manager();
-    assert_eq!(wait(&m.submit(Job::Trash(vec![f.clone()]))), Status::Done);
+    let t = m.submit(Job::Trash(vec![f.clone()]));
+    assert_eq!(wait(&t), Status::Done);
     assert!(!f.exists());
-    assert_eq!(get(home.join("data/Trash/files/в корзину.txt")), "data");
+    // место занято — ничего не затирается, а шаг остаётся в журнале
+    put(&f, "mine");
+    let u = m.submit(Job::Undo(t.take_undo()));
+    assert!(matches!(wait(&u), Status::Failed(_)));
+    assert_eq!(get(&f), "mine");
+    fs::remove_file(&f).unwrap();
+    assert_eq!(wait(&m.submit(Job::Undo(u.take_undo()))), Status::Done);
+    assert_eq!(get(&f), "data", "вернулся последний удалённый, а не старый с тем же именем");
+    fs::remove_file(&f).unwrap();
     assert!(matches!(wait(&m.submit(Job::Trash(vec![f]))), Status::Failed(_)));
+}
+
+#[test]
+fn undo_moves_but_not_overwrites() {
+    let (d, mut m) = (dirs(), manager());
+    put(&d.1.join("f"), "1");
+    put(&d.1.join("dir/x"), "2");
+    let go = |m: &mut Manager, n: &str, policy| {
+        let t = m.submit(Job::Paste { items: vec![d.1.join(n)], dest: d.2.clone(), cut: true, policy });
+        assert_eq!(wait(&t), Status::Done);
+        t.take_undo()
+    };
+    let mut steps = go(&mut m, "f", Rename);
+    steps.extend(go(&mut m, "dir", Overwrite));
+    assert_eq!((ls(&d.1).len(), steps.len()), (0, 2));
+    assert_eq!(wait(&m.submit(Job::Undo(steps))), Status::Done);
+    assert_eq!((get(d.1.join("f")), get(d.1.join("dir/x"))), ("1".into(), "2".into()));
+    assert!(ls(&d.2).is_empty());
+    // замена и слияние необратимы, копирование отмена не трогает
+    put(&d.2.join("f"), "чужой");
+    put(&d.2.join("dir/y"), "3");
+    assert!(go(&mut m, "f", Overwrite).is_empty() && go(&mut m, "dir", Overwrite).is_empty());
 }

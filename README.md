@@ -93,6 +93,8 @@ Icons need a [Nerd Font](https://www.nerdfonts.com) selected in your terminal. W
 | `s s` `s c` `s z` `s n` | sort by modification time, creation time, size, name |
 | `g h` `g d` `g c` `g Space` `g g` `G` | home, downloads, configuration, go to a path, top, bottom |
 | `A` `E` | compress, extract |
+| `u` | undo the last move, rename, move to trash or permission change |
+| `i u` `i d` `i c` `i s` `i p` | disk usage, duplicate files, checksums, sync, permissions |
 | `` ` ``, `Ctrl+]` or `F12` | built-in terminal, return from it |
 | `J` `K` | scroll the preview, turn PDF pages |
 
@@ -107,6 +109,20 @@ Open a folder, press `g`, then `r`, and start typing. Matching lines appear with
 - Lowercase text ignores case; a capital letter makes the search case-sensitive. Regular expressions work: `error|warning`.
 - Files listed in `.gitignore` are searched only if nothing was found elsewhere.
 - The first 5000 lines are shown.
+
+### Tools
+
+All of them start with `i`. Lists and checkboxes work with the mouse too.
+
+- **`i u`: disk usage.** Folders and files, largest first. `Enter` goes inside, `d` moves to trash. Other disks mounted inside the folder are not counted.
+- **`i d`: duplicate files** in the folder and below, compared by content. `a` marks every copy except the oldest, `d` moves marked files to trash. The last copy cannot be deleted. `.git` folders are skipped.
+- **`i c`: SHA-256 checksums** of the selected files. `y` copies them, `s` saves `SHA256SUMS.txt`, and pasting a checksum from a website tells you whether it matches. On a `SHA256SUMS.txt` file the same keys check everything in the list.
+- **`i s`: sync.** Copies files that are missing or older in the next panel. You see the list first; `Enter` starts, `Tab` swaps direction. Nothing is deleted, and files that are newer in the destination are left alone unless you mark them. Files of the same size count as identical if the source is not newer.
+- **`i p`: permissions and owner** (not on Windows). Toggle boxes with Space or the mouse, or type digits: `7` `5` `5`. “And everything inside” does not make ordinary files executable and keeps folders accessible.
+
+**Undo, `u`,** first shows what will be restored. It remembers the last 50 actions until you quit. Permanent deletion (`D`), copying and pastes that replaced existing files cannot be undone.
+
+**Git:** inside a repository the branch is shown next to the path, and files are marked `M` modified, `?` new, `A` added, `U` conflict. Turn it off with `git_status = false`.
 
 ### Storage
 

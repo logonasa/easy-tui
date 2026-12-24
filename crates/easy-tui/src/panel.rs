@@ -4,7 +4,7 @@ use easy_tui_core::selection::Selection;
 use easy_tui_core::CancellationToken;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 pub struct Panel {
     pub id: u64,
@@ -28,6 +28,10 @@ pub struct Panel {
     pub dir_mtime: Option<SystemTime>,
     /// Где стоял курсор в уже посещённых каталогах.
     pub memory: HashMap<PathBuf, PathBuf>,
+    pub git: Option<easy_tui_core::git::Status>,
+    /// Папка, для которой git сейчас работает, и когда спросить его снова.
+    pub git_busy: Option<(PathBuf, CancellationToken)>,
+    pub git_next: Instant,
 }
 
 impl Panel {
@@ -50,6 +54,9 @@ impl Panel {
             focus: None,
             dir_mtime: None,
             memory: HashMap::new(),
+            git: None,
+            git_busy: None,
+            git_next: Instant::now(),
         }
     }
 
@@ -101,6 +108,8 @@ impl Panel {
                 self.focus = self.memory.get(&path).cloned();
             }
             self.path = path;
+            self.git = None;
+            self.git_next = Instant::now();
             self.sel.clear();
             self.filter.clear();
             self.search.clear();

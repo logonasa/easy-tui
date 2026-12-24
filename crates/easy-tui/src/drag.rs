@@ -317,6 +317,9 @@ impl App {
     }
 
     fn modal_mouse(&mut self, k: MouseEventKind, at: Position) {
+        if matches!(self.modal, Some(Modal::Tool(_))) {
+            return self.tool_mouse(k, at);
+        }
         let r = self.areas.menu;
         let Some(Modal::Drop { sel, .. }) = &mut self.modal else { return };
         let hit = r.contains(at).then(|| (at.y - r.y) as usize).filter(|i| *i < DROP_CHOICES.len());

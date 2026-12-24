@@ -22,7 +22,7 @@ use ratatui::Frame;
 use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 
-const SPIN: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
+pub const SPIN: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
 
 /// Рамка со скруглениями; у активной — градиент слева направо.
 fn frame(f: &mut Frame, r: Rect, title: Line<'static>, bottom: Option<Line<'static>>, on: bool, p: &Palette) -> Rect {
@@ -64,14 +64,14 @@ fn title(icon: &str, s: &str, on: bool, p: &Palette) -> Line<'static> {
     Line::styled(format!(" {icon}{s} "), Style::new().fg(c).add_modifier(Modifier::BOLD))
 }
 
-fn put(f: &mut Frame, r: Rect, row: usize, l: Line<'static>) {
+pub fn put(f: &mut Frame, r: Rect, row: usize, l: Line<'static>) {
     if (row as u16) < r.height {
         f.render_widget(l, Rect { y: r.y + row as u16, height: 1, ..r });
     }
 }
 
 /// Первая видимая строка, чтобы `sel` попал в окно `h`.
-fn window(sel: usize, h: usize, n: usize) -> usize {
+pub fn window(sel: usize, h: usize, n: usize) -> usize {
     sel.saturating_sub(h / 2).min(n.saturating_sub(h))
 }
 
@@ -228,8 +228,14 @@ fn panel(f: &mut Frame, a: &mut App, i: usize, r: Rect) {
         Span::styled(format!("{} ", pn.sort.label()), Style::new().fg(p.aqua)),
         Span::styled(format!("{pos}/{total} "), Style::new().fg(p.fg)),
     ]);
-    let head = short_path(&pn.path.display().to_string(), r.width.saturating_sub(8) as usize);
-    let inner = frame(f, r, title(a.icons.pick("\u{f07c}", "", ""), &head, active, &p), Some(bottom), on, &p);
+    let git = pn.git.as_ref().map(|g| branch(g, a.icons, r.width as usize / 3));
+    let used = 8 + git.as_ref().map_or(0, |g| g.width());
+    let head = short_path(&pn.path.display().to_string(), (r.width as usize).saturating_sub(used));
+    let mut top = title(a.icons.pick("\u{f07c}", "", ""), &head, active, &p);
+    if let Some(g) = git {
+        top.push_span(Span::styled(g, Style::new().fg(p.aqua)));
+    }
+    let inner = frame(f, r, top, Some(bottom), on, &p);
     let h = inner.height as usize;
     if h == 0 {
         return;
@@ -285,16 +291,36 @@ fn panel(f: &mut Frame, a: &mut App, i: usize, r: Rect) {
             name += &format!(" → {}", clean(&t.display().to_string()));
         }
         let mark = if cur && active { ">" } else if sel { "▌" } else { " " };
-        let name_w = w.saturating_sub(1 + icon.width() + 1 + right.width());
+        let git = pn.git.as_ref().map(|g| g.mark(&e.name));
+        let name_w = w.saturating_sub(1 + icon.width() + 1 + right.width() + if git.is_some() { 2 } else { 0 });
         let mut spans = vec![
             Span::styled(mark, base.fg(p.orange)),
             Span::styled(format!("{icon} "), base.fg(if cut { p.muted } else { p.tint(tint) })),
         ];
         let q = if !pn.search.is_empty() { &pn.search } else { &pn.filter };
         spans.extend(highlight(&fit(&name, name_w), q, name_st, p.orange));
+        if let Some(m) = git {
+            let c = match m {
+                Some('?' | 'A') => p.green,
+                Some('U' | 'D') => p.red,
+                _ => p.orange,
+            };
+            spans.push(Span::styled(format!(" {}", m.unwrap_or(' ')), base.fg(c).add_modifier(Modifier::BOLD)));
+        }
         spans.push(Span::styled(right, base.fg(p.muted)));
         put(f, inner, row, Line::from(spans));
     }
+}
+
+/// Ветка git и расхождение с сервером.
+fn branch(g: &easy_tui_core::git::Status, ic: Icons, w: usize) -> String {
+    let mut s = format!("{} {}", ic.pick("\u{e0a0}", "⎇", "git:"), clean(&g.branch));
+    for (n, up) in [(g.ahead, "↑"), (g.behind, "↓")] {
+        if n > 0 {
+            s += &format!(" {up}{n}");
+        }
+    }
+    if s.width() > w { fit(&s, w) + " " } else { s + " " }
 }
 
 /// Подчёркивает совпадение с запросом.
@@ -317,7 +343,7 @@ fn highlight(s: &str, q: &str, st: Style, c: Color) -> Vec<Span<'static>> {
 }
 
 /// Путь с `~`, обрезанный слева: конец важнее начала.
-fn short_path(s: &str, w: usize) -> String {
+pub fn short_path(s: &str, w: usize) -> String {
     let home = easy_tui_core::places::home().display().to_string();
     let s = match s.strip_prefix(&home) {
         Some(r) if home.len() > 1 && (r.is_empty() || r.starts_with(['/', '\\'])) => format!("~{r}"),
@@ -569,7 +595,7 @@ fn runner(f: &mut Frame, a: &mut App, r: Rect) {
 }
 
 /// Поле ввода с курсором и выделением; длинный текст прокручивается.
-fn edit_line(f: &mut Frame, r: Rect, label: &str, e: &Edit, focus: bool, secret: bool, p: &Palette) {
+pub fn edit_line(f: &mut Frame, r: Rect, label: &str, e: &Edit, focus: bool, secret: bool, p: &Palette) {
     let lw = label.width() as u16;
     let room = r.width.saturating_sub(lw + 1) as usize;
     let text: Vec<char> = if secret { vec!['•'; e.text.len()] } else { e.text.clone() };
@@ -667,7 +693,7 @@ fn chords(f: &mut Frame, a: &App, foot: Rect) {
     }
 }
 
-fn popup(f: &mut Frame, area: Rect, w: u16, h: u16, t: &str, bottom: &str, p: &Palette) -> Rect {
+pub fn popup(f: &mut Frame, area: Rect, w: u16, h: u16, t: &str, bottom: &str, p: &Palette) -> Rect {
     let (w, h) = (w.min(area.width), h.min(area.height));
     let r = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 3, width: w, height: h };
     f.render_widget(Clear, r);
@@ -676,7 +702,7 @@ fn popup(f: &mut Frame, area: Rect, w: u16, h: u16, t: &str, bottom: &str, p: &P
     Rect { x: i.x + 1, width: i.width.saturating_sub(2), ..i }
 }
 
-fn row(r: Rect, n: u16) -> Rect {
+pub fn row(r: Rect, n: u16) -> Rect {
     Rect { y: r.y + n.min(r.height.saturating_sub(1)), height: r.height.min(1), ..r }
 }
 
@@ -786,6 +812,7 @@ fn modal(f: &mut Frame, a: &mut App, area: Rect) {
         Modal::Find(x) => finder(f, a, area, x),
         Modal::Grep(x) => grep(f, a, area, x),
         Modal::Stores(x) => stores(f, a, area, x),
+        Modal::Tool(x) => crate::tools_ui::draw(f, a, area, x),
     }
     a.modal = Some(m);
 }

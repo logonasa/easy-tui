@@ -15,6 +15,8 @@ mod runner;
 mod search;
 mod stores;
 mod textsel;
+mod tools;
+mod tools_ui;
 #[cfg(unix)]
 mod term_input;
 mod theme;
@@ -22,6 +24,7 @@ mod ui;
 #[cfg(windows)]
 mod wincon;
 
+use easy_tui_core::undo::Step;
 use easy_tui_core::{lang, tr, trf};
 use anyhow::{bail, Context, Result};
 use app::{App, Msg, Suspend};
@@ -421,6 +424,12 @@ async fn closed() {
             return;
         }
     }
+    // окно закрыли крестиком: Windows даёт программе несколько секунд на уборку
+    #[cfg(windows)]
+    if let Ok(mut close) = tokio::signal::windows::ctrl_close() {
+        close.recv().await;
+        return;
+    }
     std::future::pending().await
 }
 
@@ -486,7 +495,9 @@ async fn main_loop(app: &mut App, term: &mut Term, rx: &mut tokio::sync::mpsc::U
         if let Some(s) = app.suspend.take() {
             gate.pause();
             leave();
-            let r = suspended(s);
+            let mut undo = vec![];
+            let r = suspended(s, &mut undo);
+            app.remember(undo, 0);
             enter()?;
             term.clear()?;
             gate.resume();
@@ -507,7 +518,7 @@ async fn main_loop(app: &mut App, term: &mut Term, rx: &mut tokio::sync::mpsc::U
 }
 
 /// Терминал сейчас обычный, TUI свёрнут. Возвращает путь, на который нужно перейти.
-fn suspended(s: Suspend) -> Result<Option<PathBuf>> {
+fn suspended(s: Suspend, undo: &mut Vec<Step>) -> Result<Option<PathBuf>> {
     match s {
         Suspend::Command(v, cwd) => {
             let st = Command::new(&v[0]).args(&v[1..]).current_dir(cwd).status().with_context(|| v[0].clone())?;
@@ -536,7 +547,12 @@ fn suspended(s: Suspend) -> Result<Option<PathBuf>> {
                 }
                 let text = std::fs::read_to_string(&tmp)?;
                 let new: Vec<String> = text.lines().map(String::from).collect();
-                rename::bulk_rename(&files, &new)
+                rename::bulk_rename(&files, &new)?;
+                let pairs: Vec<_> = files.iter().zip(&new).map(|(f, n)| (f.with_file_name(n), f.clone())).filter(|(a, b)| a != b).collect();
+                if !pairs.is_empty() {
+                    undo.push(Step::Renamed(pairs));
+                }
+                Ok(())
             })();
             let _ = std::fs::remove_file(&tmp);
             r?;

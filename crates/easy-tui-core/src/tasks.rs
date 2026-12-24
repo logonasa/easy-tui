@@ -2,6 +2,7 @@
 use crate::tr;
 use crate::archive::{self, Compress, Extract};
 use crate::fsops::{self, Conflict, Ctx, Progress};
+use crate::undo::{self, Step};
 use crate::CancellationToken;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -15,6 +16,11 @@ pub enum Job {
     Delete(Vec<PathBuf>),
     Compress(Compress),
     Extract(Extract),
+    Undo(Vec<Step>),
+    /// Пары «откуда, куда», копируются с заменой.
+    Sync(Vec<(PathBuf, PathBuf)>),
+    #[cfg(unix)]
+    Perms(crate::perms::Change),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +31,9 @@ pub enum Kind {
     Delete,
     Compress,
     Extract,
+    Undo,
+    #[cfg(unix)]
+    Perms,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +54,7 @@ pub struct Task {
     /// Архив распаковки — чтобы повторить попытку с паролем.
     pub archive: Option<(PathBuf, PathBuf, archive::ExtractTo, bool)>,
     state: Mutex<State>,
+    undo: Mutex<Vec<Step>>,
 }
 
 struct State {
@@ -60,6 +70,10 @@ impl Task {
     }
     pub fn results(&self) -> Vec<PathBuf> {
         self.state.lock().unwrap().results.clone()
+    }
+    /// Забирает записанное для отмены; второй раз вернёт пустой список.
+    pub fn take_undo(&self) -> Vec<Step> {
+        std::mem::take(&mut *self.undo.lock().unwrap())
     }
     pub fn active(&self) -> bool {
         matches!(self.status(), Status::Queued | Status::Running)
@@ -137,7 +151,7 @@ impl Manager {
                     notify(task.clone());
                 }
                 // паника в одной операции не должна оставить очередь без рабочего потока
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&job, &task, &opts)))
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(job, &task, &opts)))
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("{}", tr!("внутренняя ошибка операции", "internal error in the operation"))));
                 {
                     let mut s = task.state.lock().unwrap();
@@ -168,6 +182,10 @@ impl Manager {
                 archive = Some((x.archive.clone(), x.dest.clone(), x.to, x.overwrite));
                 (Kind::Extract, title(std::slice::from_ref(&x.archive)))
             }
+            Job::Undo(v) => (Kind::Undo, undo::title(v).into()),
+            #[cfg(unix)]
+            Job::Perms(c) => (Kind::Perms, title(&c.items)),
+            Job::Sync(v) => (Kind::Copy, title(&v.iter().map(|p| p.0.clone()).collect::<Vec<_>>())),
         };
         let task = Arc::new(Task {
             id: self.next,
@@ -177,6 +195,7 @@ impl Manager {
             cancel: CancellationToken::new(),
             archive,
             state: Mutex::new(State { status: Status::Queued, started: None, finished: None, results: vec![] }),
+            undo: Default::default(),
         });
         self.next += 1;
         self.tasks.push(task.clone());
@@ -204,8 +223,8 @@ impl Manager {
     }
 }
 
-fn run(job: &Job, task: &Task, o: &Options) -> Result<Vec<PathBuf>> {
-    let ctx = Ctx { cancel: &task.cancel, progress: &task.progress, verify_content: o.verify_content };
+fn run(job: Job, task: &Task, o: &Options) -> Result<Vec<PathBuf>> {
+    let ctx = Ctx { cancel: &task.cancel, progress: &task.progress, verify_content: o.verify_content, undo: &task.undo };
     if task.cancel.is_cancelled() {
         anyhow::bail!(fsops::CANCELLED);
     }
@@ -213,10 +232,14 @@ fn run(job: &Job, task: &Task, o: &Options) -> Result<Vec<PathBuf>> {
         o.seven_zip.as_deref().context(tr!("7-Zip не найден: установите 7zz, 7z или 7za (см. easy-tui --check)", "7-Zip not found: install 7zz, 7z or 7za (see easy-tui --check)"))
     };
     match job {
-        Job::Paste { items, dest, cut, policy } => fsops::paste(items, dest, *cut, *policy, &ctx),
-        Job::Trash(v) => fsops::trash(v, &ctx).map(|_| vec![]),
-        Job::Delete(v) => fsops::delete(v, &ctx).map(|_| vec![]),
-        Job::Compress(c) => archive::compress(seven()?, c, &ctx).map(|p| vec![p]),
-        Job::Extract(x) => archive::extract(seven()?, x, &ctx).map(|p| vec![p]),
+        Job::Paste { items, dest, cut, policy } => fsops::paste(&items, &dest, cut, policy, &ctx),
+        Job::Trash(v) => fsops::trash(&v, &ctx).map(|_| vec![]),
+        Job::Delete(v) => fsops::delete(&v, &ctx).map(|_| vec![]),
+        Job::Compress(c) => archive::compress(seven()?, &c, &ctx).map(|p| vec![p]),
+        Job::Extract(x) => archive::extract(seven()?, &x, &ctx).map(|p| vec![p]),
+        Job::Undo(v) => undo::run(v, &ctx),
+        Job::Sync(v) => fsops::copy_pairs(&v, &ctx),
+        #[cfg(unix)]
+        Job::Perms(c) => crate::perms::run(&c, &ctx),
     }
 }

@@ -40,6 +40,7 @@ create             = ["a"]  # New file or folder (name/)
 rename             = ["r"]  # Rename; several files open in the editor
 trash              = ["d"]  # Move to trash
 delete             = ["D"]  # Delete permanently
+undo               = ["u"]  # Undo the last action
 copy_path          = ["y"]  # Copy path to the system clipboard
 
 # Selection
@@ -66,6 +67,13 @@ sort_name          = ["s n"]  # Sort by name
 # Archives
 compress           = ["A"]  # Compress with 7-Zip
 extract            = ["E"]  # Extract with 7-Zip
+
+# Tools
+disk_usage         = ["i u"]  # Disk usage
+checksums          = ["i c"]  # SHA-256 checksums
+sync_panels        = ["i s"]  # Copy new files to the other panel
+duplicates         = ["i d"]  # Find duplicate files
+permissions        = ["i p"]  # Permissions and owner
 
 # Go to
 go_home            = ["g h"]  # Home folder

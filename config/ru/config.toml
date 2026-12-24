@@ -23,6 +23,7 @@ enter_opens_files = false    # l и → открывают и файлы, а н�
 select_all_hidden = true     # Ctrl+a захватывает показанные скрытые файлы
 clear_selection_on_move = true  # обычное движение сбрасывает выделение (отметки Space остаются)
 confirm_trash = false        # D подтверждается всегда
+git_status = true            # ветка и изменённые файлы в репозиториях git
 
 workers = 2                  # файловых операций одновременно
 verify_content = false       # при переносе между дисками сверять содержимое, а не только размер

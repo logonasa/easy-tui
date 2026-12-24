@@ -76,6 +76,9 @@ impl Icons {
             Kind::Trash => self.pick("\u{f1f8}", "♺", "tr"),
             Kind::Delete => self.pick("\u{f00d}", "✖", "rm"),
             Kind::Compress => self.pick("\u{f410}", "▤", "7z"),
+            Kind::Undo => self.pick("\u{f0e2}", "↶", "<-"),
+            #[cfg(unix)]
+            Kind::Perms => self.pick("\u{f084}", "⚿", "ch"),
             Kind::Extract => self.pick("\u{f0c6}", "▥", "un"),
         }
     }

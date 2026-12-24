@@ -157,7 +157,44 @@ fn wait(mut kids: Vec<Child>, ctx: &Ctx) -> Result<()> {
     result
 }
 
+/// Сколько недописанный архив должен пролежать без изменений, чтобы считаться брошенным.
+const STALE: Duration = Duration::from_secs(3600);
+
+/// Номер процесса из имени временного архива `.easy-tui-<pid>-<имя>.<формат>`.
+fn temp_owner(name: &str) -> Option<u32> {
+    let (pid, rest) = name.strip_prefix(".easy-tui-")?.split_once('-')?;
+    FORMATS.iter().any(|f| rest.strip_suffix(f).is_some_and(|r| r.ends_with('.'))).then(|| pid.parse().ok())?
+}
+
+#[cfg(unix)]
+fn alive(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else { return false };
+    // SAFETY: сигнал 0 ничего не посылает, только проверяет, есть ли процесс
+    pid > 0 && (unsafe { libc::kill(pid, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
+/// Windows сама не даст удалить архив, который ещё пишет 7z.
+#[cfg(not(unix))]
+fn alive(pid: u32) -> bool {
+    pid == std::process::id()
+}
+
+/// Убирает недописанные архивы, оставшиеся после аварийного завершения программы.
+/// Возраст проверяется и при мёртвом процессе: в сетевой папке может паковать другой компьютер.
+fn sweep(dir: &Path) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(temp_owner) else { continue };
+        let old = e.metadata().is_ok_and(|m| {
+            m.is_file() && m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > STALE)
+        });
+        if old && !alive(pid) {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+}
+
 pub fn compress(bin: &Path, c: &Compress, ctx: &Ctx) -> Result<PathBuf> {
+    sweep(&c.dir);
     let tmp_name = format!(".easy-tui-{}-{}", std::process::id(), c.out_name);
     let tmp = unique_path(&c.dir, OsStr::new(&tmp_name), false);
     let r = compress_to(bin, c, &tmp, ctx).and_then(|_| {
@@ -353,6 +390,31 @@ mod tests {
         assert!(is_archive("a.tar.zst") && is_archive("B.ZIP") && !is_archive("a.txt"));
         assert_eq!(stem("проект.tar.gz"), "проект");
         assert_eq!(stem("a.7z"), "a");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweeps_only_abandoned_archives() {
+        let d = tempfile::tempdir().unwrap();
+        let mut kid = Command::new("true").spawn().unwrap();
+        kid.wait().unwrap();
+        let (dead, live) = (kid.id(), std::process::id());
+        let put = |name: String, age: u64| {
+            let f = fs::File::create(d.path().join(&name)).unwrap();
+            f.set_modified(std::time::SystemTime::now() - Duration::from_secs(age)).unwrap();
+            name
+        };
+        let gone = [put(format!(".easy-tui-{dead}-a-б.7z"), 7200), put(format!(".easy-tui-{dead}-a_1.tar.gz"), 7200)];
+        let kept = [
+            put(format!(".easy-tui-{dead}-new.7z"), 60),
+            put(format!(".easy-tui-{live}-busy.7z"), 7200),
+            put(format!(".easy-tui-{dead}-notes.txt"), 7200),
+            put(".easy-tui-mine-a.7z".into(), 7200),
+            put("a.7z".into(), 7200),
+        ];
+        sweep(d.path());
+        assert!(gone.iter().all(|n| !d.path().join(n).exists()));
+        assert!(kept.iter().all(|n| d.path().join(n).exists()));
     }
 
     #[test]

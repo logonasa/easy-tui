@@ -9,6 +9,7 @@ use crate::panel::Panel;
 use crate::preview::{self, Env, Preview};
 use crate::runner::{default_shell, Runner};
 use crate::theme::Palette;
+use crate::tools::{self, Tool};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use easy_tui_core::archive::{self, Compress, Extract, ExtractTo};
 use easy_tui_core::config::{RunMode, Settings};
@@ -17,7 +18,9 @@ use easy_tui_core::fsops::Conflict;
 use easy_tui_core::keymap::{info, Action, Code, Key, Step};
 use easy_tui_core::places::{self, Place};
 use easy_tui_core::storage::{self, Storage};
-use easy_tui_core::tasks::{Job, Manager, Options, Status, Task};
+use easy_tui_core::git;
+use easy_tui_core::undo::{self, Step as Undo};
+use easy_tui_core::tasks::{Job, Kind, Manager, Options, Status, Task};
 use easy_tui_core::{proc, rename, CancellationToken};
 use ratatui::layout::{Position, Rect};
 use crate::drag::{Drag, Press};
@@ -57,6 +60,11 @@ pub enum Msg {
     DropFailed(String),
     /// Хранилища: номер окна и что произошло.
     Store(u64, stores::Done),
+    /// Окно инструмента: номер окна и что произошло.
+    Tool(u64, tools::Done),
+    /// Что можно отменить после быстрой операции.
+    Undoable(Undo),
+    Git(u64, PathBuf, Option<git::Status>, Duration),
     AskReceive(Vec<String>, std::sync::mpsc::Sender<bool>),
     #[cfg(unix)]
     Dnd(crate::term_input::Packet),
@@ -103,6 +111,7 @@ pub enum Yes {
     Delete(Vec<PathBuf>),
     Trash(Vec<PathBuf>),
     Quit,
+    Undo,
     /// Забыть подключение к хранилищу: имя и признак NFS.
     Forget(String, bool),
     /// Начать приём файлов. Закрытое окно означает отказ.
@@ -166,6 +175,7 @@ pub enum Modal {
     Exec { path: PathBuf, sel: usize },
     Drop { items: Vec<PathBuf>, dest: PathBuf, sel: usize, at: Position },
     Stores(Box<Stores>),
+    Tool(Box<Tool>),
 }
 
 /// Работа, для которой TUI должен на время отдать терминал.
@@ -230,7 +240,12 @@ pub struct App {
     cache: Vec<(preview::Key, Arc<Preview>)>,
     dir_sizes: HashMap<PathBuf, (Option<SystemTime>, u64)>,
     history: Vec<PathBuf>,
-    gen: u64,
+    /// Что можно отменить и сколько раз отмена уже не удалась; последнее — в конце.
+    undo: Vec<(Vec<Undo>, u8)>,
+    /// Идущие отмены: номер операции и число прежних неудач.
+    undoing: Vec<(u64, u8)>,
+    git: Option<PathBuf>,
+    pub gen: u64,
     polling: bool,
     pub suspend: Option<Suspend>,
     pub storage: Arc<Storage>,
@@ -329,6 +344,7 @@ impl App {
             let _ = t.send(Msg::Task(k));
         });
         let storage = Arc::new(Storage::new(&set.dir, &set.config.tools.rclone));
+        let git = if set.config.git_status { proc::which("git") } else { None };
         let mut a = App {
             pal: env.pal.clone(),
             icons: env.icons,
@@ -366,6 +382,9 @@ impl App {
             cache: vec![],
             dir_sizes: HashMap::new(),
             history: vec![],
+            undo: vec![],
+            undoing: vec![],
+            git,
             gen: 0,
             polling: false,
             suspend: None,
@@ -493,6 +512,41 @@ impl App {
             self.history.push(path);
         }
         self.want_sizes(i);
+        self.panels[i].git_next = Instant::now();
+        self.want_git(i);
+    }
+
+    /// Спрашивает git о папке. Содержимое файлов меняется незаметно для папки, поэтому вопрос повторяется.
+    fn want_git(&mut self, i: usize) {
+        let Some(bin) = self.git.clone() else { return };
+        let p = &mut self.panels[i];
+        if let Some((path, c)) = &p.git_busy {
+            if *path == p.path {
+                return;
+            }
+            c.cancel();
+        }
+        if storage::is_remote(&p.path) || p.git_next > Instant::now() {
+            return;
+        }
+        let (id, path, cancel) = (p.id, p.path.clone(), CancellationToken::new());
+        p.git_busy = Some((path.clone(), cancel.clone()));
+        self.bg(move |tx| {
+            let t = Instant::now();
+            let s = git::status(&bin, &path, &cancel);
+            let _ = tx.send(Msg::Git(id, path, s, t.elapsed()));
+        });
+    }
+
+    // ---- отмена ----
+
+    pub fn remember(&mut self, steps: Vec<Undo>, tries: u8) {
+        // то, что не вернулось дважды, больше не загораживает более ранние действия
+        if !steps.is_empty() && tries < 2 {
+            self.undo.push((steps, tries));
+            let extra = self.undo.len().saturating_sub(50);
+            self.undo.drain(..extra);
+        }
     }
 
     /// Размеры каталогов считаются только для сортировки по размеру.
@@ -526,6 +580,9 @@ impl App {
     pub fn poll(&mut self, disks: bool) {
         if std::mem::replace(&mut self.polling, true) {
             return; // прошлый опрос ещё идёт, например завис сетевой диск
+        }
+        for i in 0..self.panels.len() {
+            self.want_git(i);
         }
         let v: Vec<_> = self.panels.iter().map(|p| (p.id, p.path.clone(), p.dir_mtime)).collect();
         let st = self.storage.clone();
@@ -669,6 +726,18 @@ impl App {
                 self.side = self.side.min(self.side_items().len().saturating_sub(1));
             }
             Msg::Store(gen, d) => self.on_store(gen, d),
+            Msg::Tool(gen, d) => self.on_tool(gen, d),
+            Msg::Undoable(s) => self.remember(vec![s], 0),
+            Msg::Git(id, path, s, took) => {
+                if let Some(p) = self.panels.iter_mut().find(|p| p.id == id && p.git_busy.as_ref().is_some_and(|b| b.0 == path)) {
+                    p.git_busy = None;
+                    if p.path == path {
+                        p.git = s;
+                        // в огромном репозитории спрашиваем реже
+                        p.git_next = Instant::now() + (took * 20).max(Duration::from_secs(5));
+                    }
+                }
+            }
             Msg::ClipSize(gen, n) => {
                 if let Some(c) = self.clip.as_mut().filter(|c| c.gen == gen) {
                     c.size = Some(n);
@@ -765,6 +834,15 @@ impl App {
 
     fn on_task(&mut self, t: Arc<Task>) {
         if !t.active() {
+            self.tool_task(&t);
+            let tries = self.undoing.iter().position(|u| u.0 == t.id).map(|i| self.undoing.remove(i).1 + 1);
+            // принятое из другого окна лежало во временном каталоге, возвращать его некуда
+            if !self.staging.iter().any(|s| s.0 == t.id) {
+                self.remember(t.take_undo(), tries.unwrap_or(0));
+            }
+            if t.kind == Kind::Undo && t.status() == Status::Done {
+                self.say(tr!("отменено", "undone"));
+            }
             if let Some(i) = self.staging.iter().position(|s| s.0 == t.id) {
                 let dir = self.staging.remove(i).1;
                 self.bg(move |_| {
@@ -795,6 +873,7 @@ impl App {
             Status::Running | Status::Queued => return,
             _ => {}
         }
+        self.panels.iter_mut().for_each(|p| p.git_next = Instant::now());
         self.reload_all();
     }
 
@@ -814,7 +893,9 @@ impl App {
     }
 
     fn on_paste(&mut self, s: &str) {
-        if self.modal.is_some() {
+        if matches!(self.modal, Some(Modal::Tool(_))) {
+            self.tool_paste(s);
+        } else if self.modal.is_some() {
             if let Some(e) = self.modal.as_mut().and_then(modal_edit) {
                 e.insert(s);
                 self.modal_changed();
@@ -1033,7 +1114,7 @@ impl App {
         // операции с файлами относятся к панели; фокус на окне справа их не запускает
         let files_only = matches!(
             info(a).category,
-            "Файловые операции" | "Выделение" | "Архивы" | "Поиск и сортировка" | "Навигация"
+            "Файловые операции" | "Выделение" | "Архивы" | "Инструменты" | "Поиск и сортировка" | "Навигация"
         ) && a != Action::Cancel;
         if files_only && self.focus != Focus::Files {
             return;
@@ -1167,6 +1248,18 @@ impl App {
                 };
                 self.modal = Some(Modal::Confirm { title, lines, yes });
             }
+            Action::Undo => match self.undo.last() {
+                None => self.say(tr!("отменять нечего", "nothing to undo")),
+                Some((v, _)) => {
+                    let lines = v.iter().rev().flat_map(|s| s.lines()).collect();
+                    self.modal = Some(Modal::Confirm { title: undo::title(v).into(), lines, yes: Yes::Undo });
+                }
+            },
+            Action::DiskUsage => self.open_usage(self.cwd(), None),
+            Action::Checksums => self.open_sums(),
+            Action::SyncPanels => self.open_sync(),
+            Action::Duplicates => self.open_dupes(),
+            Action::Permissions => self.open_perms(),
             Action::CopyPath => {
                 let v: Vec<String> = self.panel().targets().iter().map(|p| p.display().to_string()).collect();
                 self.copy_text(&v.join("\n"), tr!("путь скопирован", "path copied"));
@@ -1613,6 +1706,12 @@ impl App {
             }
             return;
         }
+        if let Modal::Tool(t) = &mut m {
+            if self.tool_key(t, raw, k) {
+                self.modal = Some(m);
+            }
+            return;
+        }
         if k.code == Code::Esc {
             match m {
                 Modal::Input { purpose: Purpose::Filter, .. } => {
@@ -1630,7 +1729,7 @@ impl App {
         let enter = k.code == Code::Enter;
         let mut changed = false;
         match &mut m {
-            Modal::Stores(_) => {} // обработано выше
+            Modal::Stores(_) | Modal::Tool(_) => {} // обработано выше
             Modal::Help { filter, scroll } => match k.code {
                 Code::Up => *scroll = scroll.saturating_sub(1),
                 Code::Down => *scroll += 1,
@@ -1838,6 +1937,12 @@ impl App {
                 self.submit(Job::Trash(v));
             }
             Yes::Quit => self.quit = true,
+            Yes::Undo => {
+                if let Some((v, tries)) = self.undo.pop() {
+                    let t = self.submit(Job::Undo(v));
+                    self.undoing.push((t.id, tries));
+                }
+            }
             Yes::Forget(name, nfs) => self.forget_store(name, nfs),
             Yes::Receive(tx) => {
                 let _ = tx.send(true);
@@ -1867,7 +1972,11 @@ impl App {
                 self.pm().sel.clear();
                 self.bg(move |tx| {
                     let to = from.with_file_name(&s);
-                    let r = rename::rename_one(&from, &to).map(|_| Some(to)).map_err(|e| format!("{e:#}"));
+                    let r = rename::rename_one(&from, &to).map_err(|e| format!("{e:#}"));
+                    if r.is_ok() && from != to {
+                        let _ = tx.send(Msg::Undoable(Undo::Renamed(vec![(to.clone(), from)])));
+                    }
+                    let r = r.map(|_| Some(to));
                     let _ = tx.send(Msg::Did(r));
                 });
             }
@@ -1892,6 +2001,7 @@ impl App {
             || self.preview_since.elapsed() < Duration::from_millis(400)
             || matches!(&self.modal, Some(Modal::Find(f)) if f.walking)
             || matches!(&self.modal, Some(Modal::Grep(g)) if g.busy)
+            || matches!(&self.modal, Some(Modal::Tool(t)) if t.busy)
     }
 
     pub fn shutdown(&mut self) {

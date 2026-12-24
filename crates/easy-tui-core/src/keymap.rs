@@ -194,6 +194,7 @@ actions! {
         Rename "rename" ["r"] "Переименовать; несколько — в редакторе";
         Trash "trash" ["d"] "В корзину";
         Delete "delete" ["D"] "Удалить навсегда";
+        Undo "undo" ["u"] "Отменить последнее действие";
         CopyPath "copy_path" ["y"] "Скопировать путь в системный буфер";
     }
     "Выделение" {
@@ -220,6 +221,13 @@ actions! {
     "Архивы" {
         Compress "compress" ["A"] "Сжать через 7-Zip";
         Extract "extract" ["E"] "Распаковать через 7-Zip";
+    }
+    "Инструменты" {
+        DiskUsage "disk_usage" ["i u"] "Что занимает место";
+        Checksums "checksums" ["i c"] "Контрольные суммы SHA-256";
+        SyncPanels "sync_panels" ["i s"] "Скопировать новое в другую панель";
+        Duplicates "duplicates" ["i d"] "Найти одинаковые файлы";
+        Permissions "permissions" ["i p"] "Права и владелец";
     }
     "Переходы" {
         GoHome "go_home" ["g h"] "Домашний каталог";

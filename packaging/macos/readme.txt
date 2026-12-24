@@ -22,7 +22,8 @@ OPTIONAL
 - Icons: open the font in the "Icon font" folder, click Install and choose
   JetBrainsMono Nerd Font Mono in your terminal settings.
 - Images and colors look best in iTerm2 (https://iterm2.com, free).
-  If it is installed, easy-tui opens in it by itself.
+  If it is installed, easy-tui opens in it by itself. iTerm2 asks whether to run
+  easy-tui.command: this is expected, click OK.
 - Word and Excel documents open in LibreOffice if it is installed
   (https://libreoffice.org), otherwise in the default app.
 - The easy-tui command in any terminal:

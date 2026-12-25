@@ -16,6 +16,7 @@ mod preview;
 mod runner;
 mod search;
 mod stores;
+mod sysclip;
 mod textsel;
 mod tools;
 mod tools_ui;

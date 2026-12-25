@@ -28,6 +28,9 @@ focus_processes    = ["P"]  # Processes window
 toggle_runner      = ["`"]  # Built-in terminal
 zoom_runner        = ["Z"]  # Toggle full-screen terminal
 leave_runner       = ["ctrl+]", "f12"]  # Return from the terminal to easy-tui
+zoom_preview       = ["z"]  # Toggle full-screen preview
+preview_wider      = ["+", "="]  # Wider preview
+preview_narrower   = ["-"]  # Narrower preview
 preview_down       = ["J"]  # Scroll preview or PDF forward
 preview_up         = ["K"]  # Scroll preview or PDF back
 

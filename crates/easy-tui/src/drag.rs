@@ -123,10 +123,11 @@ impl App {
     pub fn on_mouse(&mut self, m: MouseEvent) {
         let at = Position::new(m.column, m.row);
         if self.modal.is_some() {
+            self.resizing = false;
             self.modal_mouse(m.kind, at);
             return;
         }
-        if self.select_text(m.kind, at) {
+        if self.preview_mouse(m.kind, at) || self.select_text(m.kind, at) {
             return;
         }
         match m.kind {
@@ -172,6 +173,80 @@ impl App {
         }
     }
 
+    /// Граница превью и выделение текста в нём. `true` — событие обработано.
+    fn preview_mouse(&mut self, k: MouseEventKind, at: Position) -> bool {
+        let r = self.areas.preview;
+        if self.resizing {
+            match k {
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    self.resize_preview(self.areas.top.right().saturating_sub(at.x));
+                    return true;
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    self.resizing = false;
+                    self.save_layout();
+                    return true;
+                }
+                // отпускание кнопки могло прийтись на другое окно
+                MouseEventKind::Down(_) => self.resizing = false,
+                _ => return true,
+            }
+        }
+        let edge = r.width > 0 && !self.preview_big && (r.top()..r.bottom()).contains(&at.y) && (at.x == r.x || at.x + 1 == r.x);
+        if edge && k == MouseEventKind::Down(MouseButton::Left) {
+            self.press = None;
+            self.drag = None;
+            self.resizing = true;
+            return true;
+        }
+        let r = r.inner(ratatui::layout::Margin::new(1, 1));
+        let Some(p) = self.preview.clone().filter(|_| r.width > 0 && r.height > 0) else { return false };
+        let point = |a: &App| {
+            let row = a.preview_scroll + (at.y.clamp(r.y, r.bottom() - 1) - r.y) as usize;
+            (row.min(p.lines.len().saturating_sub(1)), at.x.clamp(r.x, r.right() - 1) - r.x)
+        };
+        match k {
+            MouseEventKind::Down(MouseButton::Left) if r.contains(at) && self.preview_ready() => {
+                let to = point(self);
+                self.preview_sel.press(&mut &*p, to);
+                // встроенный терминал и список файлов это нажатие не касается
+                self.press = None;
+                if let Some(rn) = &mut self.runner {
+                    rn.sel.range = None;
+                }
+                true
+            }
+            MouseEventKind::Down(_) => {
+                self.preview_sel.range = None;
+                false
+            }
+            _ if self.preview_sel.from.is_none() => false,
+            MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                // за верхним или нижним краем текст прокручивается сам
+                let up = k == MouseEventKind::ScrollUp || at.y < r.y;
+                if up || k == MouseEventKind::ScrollDown || at.y >= r.bottom() {
+                    let max = p.lines.len().saturating_sub(r.height as usize);
+                    self.preview_scroll = self.preview_scroll.saturating_add_signed(if up { -3 } else { 3 }).min(max);
+                }
+                let to = point(self);
+                self.preview_sel.drag(to);
+                true
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(s) = self.preview_sel.release(&mut &*p) {
+                    self.copy_selected(&s);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn copy_selected(&mut self, s: &str) {
+        let n = s.lines().count();
+        self.copy_text(s, &if n > 1 { trf!("скопировано строк: {n}", "lines copied: {n}") } else { tr!("скопировано", "copied").into() });
+    }
+
     /// Выделение текста во встроенном терминале. `true` — событие обработано.
     fn select_text(&mut self, k: MouseEventKind, at: Position) -> bool {
         let r = self.areas.runner.inner(ratatui::layout::Margin::new(1, 1));
@@ -202,8 +277,7 @@ impl App {
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 if let Some(s) = rn.select_end() {
-                    let n = s.lines().count();
-                    self.copy_text(&s, &if n > 1 { trf!("скопировано строк: {n}", "lines copied: {n}") } else { tr!("скопировано", "copied").into() });
+                    self.copy_selected(&s);
                 }
                 true
             }
@@ -218,7 +292,8 @@ impl App {
                 r.scroll(!down);
             }
         } else if a.preview.contains(at) {
-            self.scroll_preview(down);
+            let by = (a.preview.height as isize / 2).max(1);
+            self.scroll_preview(if down { by } else { -by });
         } else if let Some(i) = a.panels.iter().find(|(_, r)| r.contains(at)).map(|x| x.0) {
             let clear = self.set.config.clear_selection_on_move;
             if self.drag.is_none() {

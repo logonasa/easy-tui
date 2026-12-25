@@ -1,4 +1,4 @@
-//! Выделение текста мышью во встроенном терминале и отправка в буфер обмена.
+//! Выделение текста мышью во встроенном терминале и превью, отправка в буфер обмена.
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -15,6 +15,26 @@ pub struct TextSel {
     /// Где нажали; `None` — кнопка отпущена.
     pub from: Option<Point>,
     last: Option<(Instant, Point, u8)>,
+}
+
+/// Текст, который можно выделять: история терминала или превью.
+pub trait Grid {
+    /// Текст между точками включительно; первая не позже второй.
+    fn text(&mut self, range: (Point, Point)) -> String;
+    fn word(&mut self, at: Point) -> (Point, Point);
+    fn line(&mut self, at: Point) -> (Point, Point);
+}
+
+impl<C: Callbacks> Grid for Parser<C> {
+    fn text(&mut self, range: (Point, Point)) -> String {
+        text(self, range)
+    }
+    fn word(&mut self, at: Point) -> (Point, Point) {
+        word(self, at)
+    }
+    fn line(&mut self, at: Point) -> (Point, Point) {
+        ((at.0, 0), (at.0, self.screen().size().1.get().saturating_sub(1)))
+    }
 }
 
 /// Выполняет `f` с длиной истории и возвращает прокрутку на место.
@@ -73,38 +93,43 @@ pub fn text<C: Callbacks>(p: &mut Parser<C>, range: (Point, Point)) -> String {
     })
 }
 
-/// Слово под курсором; путь и адрес считаются одним словом.
+/// Крайние столбцы слова в столбце `x`; путь и адрес считаются одним словом.
+pub fn word_at(x: u16, char_at: impl Fn(u16) -> Option<char>) -> (u16, u16) {
+    let part = |x: u16| char_at(x).is_some_and(|c| c.is_alphanumeric() || "_-./~:@%+=?&#,$*".contains(c));
+    if !part(x) {
+        return (x, x);
+    }
+    let (mut l, mut r) = (x, x);
+    while l > 0 && part(l - 1) {
+        l -= 1;
+    }
+    while part(r + 1) {
+        r += 1;
+    }
+    // точка или запятая в конце предложения — не часть слова
+    while r > l && matches!(char_at(r), Some('.' | ',' | ':')) {
+        r -= 1;
+    }
+    (l, r)
+}
+
 fn word<C: Callbacks>(p: &mut Parser<C>, at: Point) -> (Point, Point) {
     scan(p, |p, len| {
         let Some(y) = show(p, len, at.0) else { return (at, at) };
         let s = p.screen();
-        let part = |x: u16| {
-            s.cell(y, x).is_some_and(|c| {
-                c.is_wide_continuation()
-                    || c.contents().chars().next().is_some_and(|c| c.is_alphanumeric() || "_-./~:@%+=?&#,$*".contains(c))
-            })
-        };
-        if !part(at.1) {
-            return (at, at);
-        }
-        let (mut l, mut r) = (at.1, at.1);
-        while l > 0 && part(l - 1) {
-            l -= 1;
-        }
-        while r + 1 < s.size().1.get() && part(r + 1) {
-            r += 1;
-        }
-        // точка или запятая в конце предложения — не часть слова
-        while r > l && s.cell(y, r).is_some_and(|c| matches!(c.contents(), "." | "," | ":")) {
-            r -= 1;
-        }
+        let (l, r) = word_at(at.1, |x| {
+            let c = s.cell(y, x)?;
+            // у правой половины широкого символа своего содержимого нет
+            let c = if c.is_wide_continuation() { s.cell(y, x.checked_sub(1)?)? } else { c };
+            c.contents().chars().next()
+        });
         ((at.0, l), (at.0, r))
     })
 }
 
 impl TextSel {
     /// Нажатие. Второе и третье подряд сразу выделяют слово и строку.
-    pub fn press<C: Callbacks>(&mut self, p: &mut Parser<C>, at: Point) {
+    pub fn press(&mut self, p: &mut impl Grid, at: Point) {
         let n = match self.last {
             Some((t, q, n)) if q == at && t.elapsed() < Duration::from_millis(400) => n % 3 + 1,
             _ => 1,
@@ -113,8 +138,8 @@ impl TextSel {
         self.from = Some(at);
         self.range = match n {
             1 => None,
-            2 => Some(word(p, at)),
-            _ => Some(((at.0, 0), (at.0, p.screen().size().1.get().saturating_sub(1)))),
+            2 => Some(p.word(at)),
+            _ => Some(p.line(at)),
         };
     }
 
@@ -129,9 +154,9 @@ impl TextSel {
     }
 
     /// Кнопка отпущена: что скопировать.
-    pub fn release<C: Callbacks>(&mut self, p: &mut Parser<C>) -> Option<String> {
+    pub fn release(&mut self, p: &mut impl Grid) -> Option<String> {
         self.from.take()?;
-        self.text = text(p, self.range?);
+        self.text = p.text(ordered(self.range?));
         if self.text.trim().is_empty() {
             self.range = None;
             return None;
@@ -140,9 +165,9 @@ impl TextSel {
     }
 
     /// Снимает выделение, если под ним уже другой текст.
-    pub fn check<C: Callbacks>(&mut self, p: &mut Parser<C>) {
+    pub fn check(&mut self, p: &mut impl Grid) {
         if let (Some(r), None) = (self.range, self.from) {
-            if text(p, r) != self.text {
+            if p.text(ordered(r)) != self.text {
                 self.range = None;
             }
         }

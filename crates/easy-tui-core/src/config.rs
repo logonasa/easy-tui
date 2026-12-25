@@ -53,6 +53,7 @@ pub struct Config {
     pub verify_content: bool,
     pub preview_text_kb: u64,
     pub preview_line_numbers: bool,
+    pub preview_wrap: bool,
     pub preview_cache_mb: usize,
     pub media_thumbnails: bool,
     pub shell: String,
@@ -98,6 +99,7 @@ impl Default for Config {
             verify_content: false,
             preview_text_kb: 256,
             preview_line_numbers: true,
+            preview_wrap: true,
             preview_cache_mb: 64,
             media_thumbnails: true,
             shell: String::new(),
@@ -217,6 +219,15 @@ pub struct Settings {
     pub keymap: Keymap,
     pub open: Open,
     pub pins: Pins,
+    pub layout: Layout,
+}
+
+/// Размеры окон, которые пользователь выбрал мышью или клавишами.
+#[derive(Default, serde::Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct Layout {
+    /// Ширина превью в тысячных долях места, общего с файловыми панелями.
+    pub preview: Option<u16>,
 }
 
 pub fn default_dir() -> PathBuf {
@@ -294,10 +305,15 @@ pub fn load(dir: &Path) -> Result<Settings> {
         keymap: Keymap::parse(&text).with_context(|| trf!("ошибки в {}", "errors in {}", kp.display()))?,
         open: read(&dir.join("open.toml"))?,
         pins: read(&dir.join("pins.toml"))?,
+        layout: read(&dir.join("layout.toml")).unwrap_or_default(),
         dir: dir.to_path_buf(),
         config,
         theme,
     })
+}
+
+pub fn save_layout(dir: &Path, l: &Layout) -> Result<()> {
+    write_atomic(&dir.join("layout.toml"), &toml::to_string(l)?)
 }
 
 pub fn save_pins(dir: &Path, pins: &Pins) -> Result<()> {

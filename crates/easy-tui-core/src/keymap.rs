@@ -182,6 +182,9 @@ actions! {
         ToggleRunner "toggle_runner" ["`"] "Встроенный терминал";
         ZoomRunner "zoom_runner" ["Z"] "Терминал на весь экран и обратно";
         LeaveRunner "leave_runner" ["ctrl+]", "f12"] "Вернуться из терминала в easy-tui";
+        ZoomPreview "zoom_preview" ["z"] "Превью на весь экран и обратно";
+        PreviewWider "preview_wider" ["+", "="] "Окно превью шире";
+        PreviewNarrower "preview_narrower" ["-"] "Окно превью уже";
         PreviewDown "preview_down" ["J"] "Прокрутить превью или PDF вперёд";
         PreviewUp "preview_up" ["K"] "Прокрутить превью или PDF назад";
     }

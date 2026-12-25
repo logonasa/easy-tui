@@ -5,6 +5,7 @@ pub mod dupes;
 pub mod entry;
 pub mod fsops;
 pub mod git;
+pub mod journal;
 pub mod keymap;
 pub mod lang;
 pub mod naming;

@@ -22,10 +22,14 @@ use std::time::{Duration, SystemTime};
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{Color as SynColor, ScopeSelectors, StyleModifier, Theme as SynTheme, ThemeItem, ThemeSettings};
 use syntect::parsing::SyntaxSet;
+use crate::textsel::{self, Grid, Point};
+use std::collections::HashMap;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const TOOL_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_LINES: usize = 4000;
+/// Дальше строка обрезается, в байтах.
+const LONG_LINE: usize = 20_000;
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Key {
@@ -40,8 +44,50 @@ pub struct Image {
     pub id: u64,
 }
 
+/// Перенос строки, которая шире окна.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Wrap {
+    /// По настройке `preview_wrap`.
+    Auto,
+    Always,
+    /// Таблицы и шестнадцатеричный вид: перенос их испортит.
+    Never,
+}
+
+/// Строка содержимого до переноса.
+pub struct Text {
+    pub line: Line<'static>,
+    /// Начало первой строки на экране и её продолжений: номер, полоса цитаты. В копируемый текст не входит.
+    pub lead: [Vec<Span<'static>>; 2],
+    /// Отступ продолжений.
+    pub hang: usize,
+    pub wrap: Wrap,
+    /// Исходный текст, если в нём есть табуляции: на экране вместо них пробелы.
+    pub raw: Option<String>,
+}
+
+impl From<Line<'static>> for Text {
+    fn from(line: Line<'static>) -> Text {
+        Text { line, lead: [vec![], vec![]], hang: 0, wrap: Wrap::Auto, raw: None }
+    }
+}
+
+/// Откуда взялась строка на экране.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Row {
+    /// Номер строки содержимого.
+    pub line: u32,
+    /// С какого её символа начинается эта часть.
+    start: u32,
+    /// Столбцы слева, которые не относятся к тексту.
+    pub skip: u16,
+}
+
 pub struct Preview {
     pub lines: Vec<Line<'static>>,
+    /// По одной на каждую из `lines`.
+    pub rows: Vec<Row>,
+    raws: HashMap<u32, String>,
     pub image: Option<Image>,
     /// Число страниц PDF.
     pub pages: Option<usize>,
@@ -71,29 +117,142 @@ pub fn build(key: &Key, env: &Env, cancel: &CancellationToken) -> Result<Preview
     if cancel.is_cancelled() {
         bail!("cancelled");
     }
-    let text: usize = b.lines.iter().flat_map(|l| &l.spans).map(|s| s.content.len() + 48).sum();
     let img = b.image.as_ref().map_or(0, |_| {
         let f = env.picker.as_ref().map_or((10, 20), |p| (p.font_size().width as usize, p.font_size().height as usize));
         key.size.0 as usize * key.size.1 as usize * f.0 * f.1 * 4
     });
-    Ok(Preview { lines: b.lines, image: b.image, pages: b.pages, cost: text + img })
+    // высота картинки уже рассчитана по числу строк над ней
+    let auto = env.cfg.preview_wrap && b.image.is_none();
+    let mut p = Preview::new(b.lines, key.size.0 as usize, auto);
+    let text: usize = p.lines.iter().flat_map(|l| &l.spans).map(|s| s.content.len() + 48).sum();
+    let raws: usize = p.raws.values().map(|r| r.len() + 48).sum();
+    (p.image, p.pages, p.cost) = (b.image, b.pages, text + raws + img);
+    Ok(p)
+}
+
+impl Preview {
+    pub fn message(s: &str) -> Preview {
+        Preview::new(vec![Text { wrap: Wrap::Always, ..Line::raw(clean(s)).into() }], 40, true)
+    }
+
+    fn new(text: Vec<Text>, width: usize, auto: bool) -> Preview {
+        let mut p = Preview { lines: vec![], rows: vec![], raws: HashMap::new(), image: None, pages: None, cost: 0 };
+        for (i, t) in text.into_iter().enumerate() {
+            let i = i as u32;
+            let lead = t.lead[0].iter().map(|s| s.width()).sum::<usize>();
+            let fold = t.wrap == Wrap::Always || t.wrap == Wrap::Auto && auto;
+            // в совсем узком окне отступ не должен съесть место для текста
+            let room = width.saturating_sub(lead);
+            let hang = if t.hang < room / 2 { t.hang } else { 0 };
+            let parts = if fold { wrap(t.line, room, hang) } else { vec![t.line] };
+            let mut start = 0;
+            for (k, part) in parts.into_iter().enumerate() {
+                let hang = if k > 0 { hang } else { 0 };
+                p.rows.push(Row { line: i, start, skip: (lead + hang) as u16 });
+                start += (part.spans.iter().map(|s| s.content.chars().count()).sum::<usize>() - hang) as u32;
+                let mut spans = t.lead[k.min(1)].clone();
+                spans.extend(part.spans);
+                p.lines.push(Line::from(spans));
+            }
+            p.raws.extend(t.raw.map(|r| (i, r)));
+        }
+        p
+    }
+
+    /// Строки экрана, на которых лежит строка содержимого `line`.
+    pub fn span(&self, line: u32) -> std::ops::Range<usize> {
+        self.rows.partition_point(|r| r.line < line)..self.rows.partition_point(|r| r.line <= line)
+    }
+
+    /// Выделенные знаки строки `n`: столбец, ширина, номер символа и сам знак.
+    fn picked(&self, n: usize, (a, b): (Point, Point)) -> Vec<(u16, u16, u32, &str)> {
+        let (Some(l), Some(row)) = (self.lines.get(n), self.rows.get(n)) else { return vec![] };
+        if n < a.0 || n > b.0 {
+            return vec![];
+        }
+        let from = if n == a.0 { a.1.max(row.skip) } else { row.skip };
+        let to = if n == b.0 { b.1 } else { u16::MAX };
+        let (mut x, mut i, mut out) = (0u16, row.start, Vec::new());
+        for g in l.styled_graphemes(Style::default()).map(|g| g.symbol) {
+            let w = g.width() as u16;
+            if x >= row.skip {
+                if x + w > from && x <= to {
+                    out.push((x, w, i, g));
+                }
+                i += g.chars().count() as u32;
+            }
+            x = x.saturating_add(w);
+        }
+        out
+    }
+
+    /// Столбцы строки `n`, которые надо подсветить; пустая строка внутри выделения видна одной клеткой.
+    pub fn marked(&self, n: usize, range: (Point, Point)) -> Option<std::ops::Range<u16>> {
+        let v = self.picked(n, range);
+        match (v.first(), v.last()) {
+            (Some(a), Some(b)) => Some(a.0..b.0 + b.1),
+            _ if n >= range.0 .0 && n < range.1 .0 => self.rows.get(n).filter(|r| self.lines[n].width() <= r.skip as usize).map(|r| r.skip..r.skip + 1),
+            _ => None,
+        }
+    }
+}
+
+impl Grid for &Preview {
+    fn text(&mut self, range: (Point, Point)) -> String {
+        let mut out = String::new();
+        for n in range.0 .0..=range.1 .0.min(self.rows.len().saturating_sub(1)) {
+            let Some(row) = self.rows.get(n) else { break };
+            if n > range.0 .0 && self.rows[n - 1].line != row.line {
+                out.push('\n');
+            }
+            let v = self.picked(n, range);
+            match (self.raws.get(&row.line), v.first(), v.last()) {
+                (Some(raw), Some(a), Some(b)) => {
+                    let (from, to, mut at) = (a.2, b.2 + b.3.chars().count() as u32, 0);
+                    for c in raw.chars() {
+                        // табуляция принадлежит той части, где она началась
+                        if (from..to).contains(&at) {
+                            out.push(c);
+                        }
+                        at += if c == '\t' { TAB.len() as u32 } else { 1 };
+                    }
+                }
+                _ => out.extend(v.iter().map(|g| g.3)),
+            }
+        }
+        out
+    }
+
+    fn word(&mut self, at: Point) -> (Point, Point) {
+        let v = self.picked(at.0, ((at.0, 0), (at.0, u16::MAX)));
+        let char_at = |x: u16| v.iter().find(|g| (g.0..g.0 + g.1.max(1)).contains(&x)).and_then(|g| g.3.chars().next());
+        let (l, r) = textsel::word_at(at.1, char_at);
+        ((at.0, l), (at.0, r))
+    }
+
+    fn line(&mut self, at: Point) -> (Point, Point) {
+        let r = self.rows.get(at.0).map_or(at.0..at.0 + 1, |r| self.span(r.line));
+        ((r.start, 0), (r.end - 1, u16::MAX))
+    }
 }
 
 struct Builder<'a> {
     key: &'a Key,
     env: &'a Env,
     cancel: &'a CancellationToken,
-    lines: Vec<Line<'static>>,
+    lines: Vec<Text>,
     image: Option<Image>,
     pages: Option<usize>,
 }
+
+const TAB: &str = "    ";
 
 /// Управляющие символы из чужих файлов не должны попасть в терминал.
 pub fn clean(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
-            '\t' => out.push_str("    "),
+            '\t' => out.push_str(TAB),
             c if c.is_control() => {}
             '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {}
             c => out.push(c),
@@ -222,18 +381,18 @@ fn read_capped(r: impl Read, cap: u64) -> std::io::Result<Vec<u8>> {
 impl Builder<'_> {
     fn text(&mut self, s: impl AsRef<str>) {
         let st = Style::new().fg(self.env.pal.fg);
-        self.lines.push(Line::styled(clean(s.as_ref()), st));
+        self.lines.push(Line::styled(clean(s.as_ref()), st).into());
     }
     fn note(&mut self, s: impl AsRef<str>) {
         let st = Style::new().fg(self.env.pal.muted);
-        self.lines.push(Line::styled(clean(s.as_ref()), st));
+        self.lines.push(Line::styled(clean(s.as_ref()), st).into());
     }
     fn field(&mut self, k: &str, v: impl AsRef<str>) {
         let p = &self.env.pal;
         self.lines.push(Line::from(vec![
             Span::styled(format!("{k:<12}"), Style::new().fg(p.yellow)),
             Span::styled(clean(v.as_ref()), Style::new().fg(p.fg)),
-        ]));
+        ]).into());
     }
     fn width(&self) -> usize {
         self.key.size.0 as usize
@@ -258,7 +417,7 @@ impl Builder<'_> {
             self.lines.push(Line::from(vec![
                 Span::styled(format!("{i} "), Style::new().fg(c)),
                 Span::styled(clean(&e.name), Style::new().fg(if e.is_dir { c } else { self.env.pal.fg })),
-            ]));
+            ]).into());
         }
         Ok(())
     }
@@ -294,8 +453,8 @@ impl Builder<'_> {
             self.lines.clear();
             self.image = None;
             self.pages = None;
-            self.lines.push(Line::styled(clean(&format!("{err:#}")), Style::new().fg(self.env.pal.orange)));
-            self.lines.push(Line::default());
+            self.lines.push(Line::styled(clean(&format!("{err:#}")), Style::new().fg(self.env.pal.orange)).into());
+            self.lines.push(Line::default().into());
             self.binary(e)?;
         }
         Ok(())
@@ -333,21 +492,27 @@ impl Builder<'_> {
                 return;
             }
             let mut spans = Vec::new();
-            if numbers {
-                spans.push(Span::styled(format!("{:>digits$} ", i + 1), Style::new().fg(p.border)));
-            }
             // подсветка строк вроде минифицированного JS стоит секунды
             let short = l.len() < 2000;
-            let l = if short { l } else { &l[..l.floor_char_boundary(2000)] };
-            let full = format!("{l}\n");
+            let cut = &l[..l.floor_char_boundary(LONG_LINE)];
+            let full = format!("{cut}\n");
             match hl.as_mut().filter(|_| short).and_then(|h| h.highlight_line(&full, syntaxes()).ok()) {
                 Some(parts) => spans.extend(parts.into_iter().map(|(st, t)| {
                     let f = st.foreground;
                     Span::styled(clean(t), Style::new().fg(ratatui::style::Color::Rgb(f.r, f.g, f.b)))
                 })),
-                None => spans.push(Span::styled(clean(l), Style::new().fg(p.fg))),
+                None => spans.push(Span::styled(clean(cut), Style::new().fg(p.fg))),
             }
-            self.lines.push(Line::from(spans));
+            if cut.len() < l.len() {
+                spans.push(Span::styled(" …", Style::new().fg(p.muted)));
+            }
+            let raw = cut.contains('\t').then(|| cut.chars().filter(|c| *c == '\t' || !clean(c.encode_utf8(&mut [0; 4])).is_empty()).collect());
+            let lead = if numbers {
+                [format!("{:>digits$} ", i + 1), " ".repeat(digits + 1)].map(|s| vec![Span::styled(s, Style::new().fg(p.border))])
+            } else {
+                [vec![], vec![]]
+            };
+            self.lines.push(Text { lead, raw, ..Line::from(spans).into() });
         }
     }
 
@@ -360,18 +525,19 @@ impl Builder<'_> {
         }
         self.field(tr!("Изменён", "Modified"), fmt_time(e.mtime));
         self.field(tr!("Создан", "Created"), fmt_time(e.btime));
-        self.lines.push(Line::default());
+        self.lines.push(Line::default().into());
         let head = read_capped(File::open(self.path())?, 512)?;
         let per = if self.width() >= 70 { 16 } else { 8 };
         for (i, c) in head.chunks(per).enumerate() {
             let hex: String = c.iter().map(|b| format!("{b:02x} ")).collect();
             let asc: String = c.iter().map(|b| if (32..127).contains(b) { *b as char } else { '.' }).collect();
             let p = &self.env.pal;
-            self.lines.push(Line::from(vec![
+            let l = Line::from(vec![
                 Span::styled(format!("{:04x} ", i * per), Style::new().fg(p.muted)),
                 Span::styled(format!("{hex:<w$}", w = per * 3), Style::new().fg(p.aqua)),
                 Span::styled(asc, Style::new().fg(p.fg)),
-            ]));
+            ]);
+            self.lines.push(Text { wrap: Wrap::Never, ..l.into() });
         }
         Ok(())
     }
@@ -537,7 +703,7 @@ impl Builder<'_> {
 
     fn heading(&mut self, s: &str) {
         let st = Style::new().fg(self.env.pal.yellow).add_modifier(Modifier::BOLD);
-        self.lines.push(Line::styled(clean(s), st));
+        self.lines.push(Line::styled(clean(s), st).into());
     }
 
     fn office_xml(&mut self, xml: &str) -> Result<()> {
@@ -546,7 +712,6 @@ impl Builder<'_> {
         let (mut cur, mut in_text, mut head, mut row, mut cells) = (String::new(), false, false, 0u32, Vec::<String>::new());
         // в Word и PowerPoint текст лежит в <t>, в OpenDocument — прямо в <p>/<h>
         let ooxml = !xml.contains("office:document-content");
-        let w = self.width();
         loop {
             match r.read_event()? {
                 Event::Start(e) => match e.local_name().as_ref() {
@@ -589,7 +754,7 @@ impl Builder<'_> {
                             } else {
                                 Style::new().fg(self.env.pal.fg)
                             };
-                            self.lines.extend(wrap(Line::styled(clean(&s), st), w, 0));
+                            self.lines.push(Text { wrap: Wrap::Always, ..Line::styled(clean(&s), st).into() });
                         }
                     }
                     "tc" | "table-cell" if row > 0 => cells.push(String::new()),
@@ -628,17 +793,16 @@ impl Builder<'_> {
             let rows: Vec<Vec<String>> =
                 r.rows().take(200).map(|r| r.iter().take(20).map(|c| clean(&c.to_string())).collect()).collect();
             let p = self.env.pal.clone();
-            self.lines.extend(crate::markdown::table(&rows, false, self.width(), &p));
+            self.lines.extend(crate::markdown::table(&rows, false, self.width(), &p).into_iter().map(|l| Text { wrap: Wrap::Never, ..l.into() }));
             if r.height() > 200 {
                 self.note(trf!("… всего строк: {}", "… rows in total: {}", r.height()));
             }
-            self.lines.push(Line::default());
+            self.lines.push(Line::default().into());
         }
         Ok(())
     }
 
     fn old_doc(&mut self) -> Result<()> {
-        let w = self.width();
         let mut text = None;
         for (tool, args) in [("antiword", vec!["-m", "UTF-8.txt"]), ("catdoc", vec!["-d", "utf-8"])] {
             if let Some(bin) = proc::which(tool) {
@@ -662,7 +826,7 @@ impl Builder<'_> {
         let s = String::from_utf8_lossy(&text.unwrap_or_default()).into_owned();
         for l in s.lines().take(MAX_LINES) {
             let l = Line::styled(clean(l), Style::new().fg(self.env.pal.fg));
-            self.lines.extend(wrap(l, w, 0));
+            self.lines.push(Text { wrap: Wrap::Always, ..l.into() });
         }
         Ok(())
     }
@@ -687,7 +851,7 @@ impl Builder<'_> {
                 Span::styled(format!("{size:>6} {packed:>6}  "), Style::new().fg(p.muted)),
                 Span::raw("  ".repeat(depth.min(20))),
                 Span::styled(format!("{icon} {name}"), Style::new().fg(if i.is_dir { p.blue } else { p.fg })),
-            ]));
+            ]).into());
         }
         if items.len() > MAX_LINES {
             self.note(trf!("… всего объектов: {}", "… items in total: {}", items.len()));
@@ -1006,6 +1170,48 @@ mod tests {
         show(&p, None);
         assert_eq!(decode("привет".as_bytes()[..11].as_ref()), ("приве".into(), "UTF-8"));
         assert_eq!(decode(&encoding_rs::WINDOWS_1251.encode("Привет, это обычный русский текст").0).0, "Привет, это обычный русский текст");
+    }
+
+    #[test]
+    fn copied_text_is_the_source() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.py");
+        let long = format!("\tx = '{}' # конец 日本語", "слово и ещё ".repeat(12));
+        let src = format!("def f():\n{long}\n\n\treturn x\n");
+        std::fs::write(&p, &src).unwrap();
+        let v = show(&p, None);
+        let mut g = &v;
+        assert!(v.lines.iter().all(|l| l.width() <= 61) && v.span(1).len() > 2, "{:?}", v.lines);
+        assert!(v.lines[0].to_string().starts_with("  1 def") && v.lines[2].to_string().starts_with("    "));
+        // без номеров строк, переносов и с настоящими табуляциями
+        assert_eq!(g.text(((0, 0), (v.rows.len() - 1, u16::MAX))), src.trim_end());
+        let l = g.line((2, 9));
+        assert_eq!((l.0 .0, g.text(l)), (1, long));
+        assert_eq!(g.text(((0, 4), (0, 6))), "def");
+        assert_eq!(g.word((0, 8)), ((0, 8), (0, 8)));
+        assert_eq!(g.word((0, 5)), ((0, 4), (0, 6)));
+        // пустая строка внутри выделения видна, номер строки не подсвечен
+        let all = ((0, 0), (v.rows.len() - 1, 60));
+        assert_eq!((v.marked(0, all), v.marked(v.span(2).start, all)), (Some(4..12), Some(4..5)));
+
+        let p = d.path().join("a.md");
+        std::fs::write(&p, "```sh\ncd /tmp\nls\n```\n\n- раз два три четыре пять шесть семь восемь девять десять одиннадцать\n").unwrap();
+        let v = show(&p, None);
+        let t = (&v).text(((0, 0), (v.rows.len() - 1, u16::MAX)));
+        assert!(t.starts_with("cd /tmp\nls\n") && t.contains("девять десять одиннадцать"), "{t}");
+    }
+
+    #[test]
+    fn long_line_is_shown_whole() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.txt");
+        std::fs::write(&p, "ab ".repeat(3000)).unwrap();
+        let mut e = env(None);
+        let key = Key { path: p, mtime: None, size: (40, 10), page: 0 };
+        let v = build(&key, &e, &CancellationToken::new()).unwrap();
+        assert_eq!((&v).text(((0, 0), (v.rows.len() - 1, u16::MAX))), "ab ".repeat(3000));
+        e.cfg.preview_wrap = false;
+        assert_eq!(build(&key, &e, &CancellationToken::new()).unwrap().lines.len(), 1);
     }
 
     #[test]

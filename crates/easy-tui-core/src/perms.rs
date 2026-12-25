@@ -25,7 +25,7 @@ pub struct Change {
 }
 
 /// Прежнее состояние файла — для отмены.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Old {
     pub path: PathBuf,
     pub mode: u32,

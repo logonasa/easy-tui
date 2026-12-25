@@ -30,6 +30,7 @@ verify_content = false       # when moving between disks compare contents, not o
 
 preview_text_kb = 256
 preview_line_numbers = true
+preview_wrap = true          # long lines continue on the next row
 preview_cache_mb = 64
 media_thumbnails = true      # video frame and audio cover
 

@@ -1,20 +1,19 @@
 //! Markdown → строки терминала.
-use crate::preview::{clean, wrap};
+use crate::preview::{clean, Text, Wrap};
 use crate::theme::Palette;
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-type Highlighter<'a> = dyn Fn(&str, &str) -> Vec<Line<'static>> + 'a;
+type Highlighter<'a> = dyn Fn(&str, &str) -> Vec<Text> + 'a;
 
 struct R<'a> {
-    out: Vec<Line<'static>>,
+    out: Vec<Text>,
     cur: Vec<Span<'static>>,
     styles: Vec<Style>,
     lists: Vec<Option<u64>>,
     quote: usize,
-    width: usize,
     pal: &'a Palette,
     indent: usize,
 }
@@ -33,23 +32,19 @@ impl R<'_> {
         if self.cur.is_empty() {
             return;
         }
-        let l = Line::from(std::mem::take(&mut self.cur));
-        let q = self.quote * 2;
-        for l in wrap(l, self.width.saturating_sub(q).max(8), self.indent) {
-            let mut s = if q > 0 { self.prefix() } else { vec![] };
-            s.extend(l.spans);
-            self.out.push(Line::from(s));
-        }
+        let line = Line::from(std::mem::take(&mut self.cur));
+        let lead = if self.quote > 0 { self.prefix() } else { vec![] };
+        self.out.push(Text { lead: [lead.clone(), lead], hang: self.indent, wrap: Wrap::Always, ..line.into() });
     }
     fn gap(&mut self) {
         self.flush();
-        if self.lists.is_empty() && self.out.last().is_some_and(|l| l.width() > 0) {
-            self.out.push(Line::default());
+        if self.lists.is_empty() && self.out.last().is_some_and(|t| t.line.width() > 0 || !t.lead[0].is_empty()) {
+            self.out.push(Line::default().into());
         }
     }
 }
 
-pub fn render(src: &str, width: usize, pal: &Palette, highlight: impl Fn(&str, &str) -> Vec<Line<'static>>) -> Vec<Line<'static>> {
+pub fn render(src: &str, width: usize, pal: &Palette, highlight: impl Fn(&str, &str) -> Vec<Text>) -> Vec<Text> {
     let highlight: &Highlighter = &highlight;
     let mut r = R {
         out: vec![],
@@ -57,7 +52,6 @@ pub fn render(src: &str, width: usize, pal: &Palette, highlight: impl Fn(&str, &
         styles: vec![Style::new().fg(pal.fg)],
         lists: vec![],
         quote: 0,
-        width,
         pal,
         indent: 0,
     };
@@ -78,7 +72,7 @@ pub fn render(src: &str, width: usize, pal: &Palette, highlight: impl Fn(&str, &
                 Event::End(TagEnd::Table) => {
                     let lines = table(t, true, width, pal);
                     rows = None;
-                    r.out.extend(lines);
+                    r.out.extend(lines.into_iter().map(|l| Text { wrap: Wrap::Never, ..l.into() }));
                     r.gap();
                 }
                 _ => {}
@@ -152,7 +146,7 @@ pub fn render(src: &str, width: usize, pal: &Palette, highlight: impl Fn(&str, &
                     r.flush();
                     r.styles.pop();
                     if l == HeadingLevel::H1 {
-                        r.out.push(Line::styled("━".repeat(width.min(60)), Style::new().fg(pal.border)));
+                        r.out.push(Line::styled("━".repeat(width.min(60)), Style::new().fg(pal.border)).into());
                     } else {
                         r.gap();
                     }
@@ -167,9 +161,8 @@ pub fn render(src: &str, width: usize, pal: &Palette, highlight: impl Fn(&str, &
                 TagEnd::CodeBlock => {
                     if let Some((lang, text)) = code.take() {
                         for l in highlight(&text, &lang) {
-                            let mut s = vec![Span::styled("│ ", Style::new().fg(pal.border))];
-                            s.extend(l.spans);
-                            r.out.push(Line::from(s));
+                            let bar = vec![Span::styled("│ ", Style::new().fg(pal.border))];
+                            r.out.push(Text { lead: [bar.clone(), bar], ..l });
                         }
                         r.gap();
                     }
@@ -198,7 +191,7 @@ pub fn render(src: &str, width: usize, pal: &Palette, highlight: impl Fn(&str, &
             Event::HardBreak => r.flush(),
             Event::Rule => {
                 r.gap();
-                r.out.push(Line::styled("─".repeat(width), Style::new().fg(pal.border)));
+                r.out.push(Line::styled("─".repeat(width), Style::new().fg(pal.border)).into());
                 r.gap();
             }
             Event::TaskListMarker(x) => {

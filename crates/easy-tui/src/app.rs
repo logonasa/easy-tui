@@ -8,6 +8,8 @@ use crate::opener::{self, Launch};
 use crate::panel::Panel;
 use crate::preview::{self, Env, Preview};
 use crate::runner::{default_shell, Runner};
+use crate::sysclip::{self, Files};
+use crate::textsel::TextSel;
 use crate::theme::Palette;
 use crate::tools::{self, Tool};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -19,6 +21,7 @@ use easy_tui_core::keymap::{info, Action, Code, Key, Step};
 use easy_tui_core::places::{self, Place};
 use easy_tui_core::storage::{self, Storage};
 use easy_tui_core::git;
+use easy_tui_core::journal::{self, Journal, Taken};
 use easy_tui_core::undo::{self, Step as Undo};
 use easy_tui_core::tasks::{Job, Kind, Manager, Options, Status, Task};
 use easy_tui_core::{proc, rename, CancellationToken};
@@ -65,6 +68,10 @@ pub enum Msg {
     /// Что можно отменить после быстрой операции.
     Undoable(Undo),
     Git(u64, PathBuf, Option<git::Status>, Duration),
+    /// Метка системного буфера в момент копирования в easy-tui.
+    Stamp(u64, String),
+    /// Ответ системного буфера на вставку: что в нём, куда и как вставлять, присланный терминалом текст.
+    System(Option<Files>, PathBuf, Conflict, Option<String>),
     AskReceive(Vec<String>, std::sync::mpsc::Sender<bool>),
     #[cfg(unix)]
     Dnd(crate::term_input::Packet),
@@ -99,6 +106,8 @@ pub struct Clip {
     pub size: Option<u64>,
     /// Что положено в системный буфер: по этому тексту узнаётся вставка файлов в Windows.
     text: String,
+    /// Файлы, которые лежали в системном буфере ещё до этого копирования.
+    stamp: Option<String>,
     gen: u64,
 }
 
@@ -199,6 +208,8 @@ pub struct Areas {
     pub side_offset: usize,
     pub panels: Vec<(usize, Rect)>,
     pub preview: Rect,
+    /// Файловые панели вместе с превью.
+    pub top: Rect,
     pub processes: Rect,
     pub clipboard: Rect,
     pub runner: Rect,
@@ -234,6 +245,13 @@ pub struct App {
     pub preview_key: Option<preview::Key>,
     pub preview_since: Instant,
     pub preview_scroll: usize,
+    /// Превью на весь экран.
+    pub preview_big: bool,
+    pub preview_sel: TextSel,
+    /// Мышью тянут границу превью.
+    pub resizing: bool,
+    /// Какую строку содержимого вернуть наверх, когда превью пересчитается под новую ширину.
+    keep_line: Option<u32>,
     /// Найденная строка: файл, номер, прокручено ли к ней превью.
     pub reveal: Option<(PathBuf, usize, bool)>,
     last_grep: String,
@@ -242,8 +260,7 @@ pub struct App {
     cache: Vec<(preview::Key, Arc<Preview>)>,
     dir_sizes: HashMap<PathBuf, (Option<SystemTime>, u64)>,
     history: Vec<PathBuf>,
-    /// Что можно отменить и сколько раз отмена уже не удалась; последнее — в конце.
-    undo: Vec<(Vec<Undo>, u8)>,
+    undo: Journal,
     /// Идущие отмены: номер операции и число прежних неудач.
     undoing: Vec<(u64, u8)>,
     git: Option<PathBuf>,
@@ -377,6 +394,10 @@ impl App {
             preview_key: None,
             preview_since: Instant::now(),
             preview_scroll: 0,
+            preview_big: false,
+            preview_sel: TextSel::default(),
+            resizing: false,
+            keep_line: None,
             reveal: None,
             last_grep: String::new(),
             page: (PathBuf::new(), 0),
@@ -384,7 +405,7 @@ impl App {
             cache: vec![],
             dir_sizes: HashMap::new(),
             history: vec![],
-            undo: vec![],
+            undo: Journal::load(journal::default_file()),
             undoing: vec![],
             git,
             gen: 0,
@@ -543,12 +564,7 @@ impl App {
     // ---- отмена ----
 
     pub fn remember(&mut self, steps: Vec<Undo>, tries: u8) {
-        // то, что не вернулось дважды, больше не загораживает более ранние действия
-        if !steps.is_empty() && tries < 2 {
-            self.undo.push((steps, tries));
-            let extra = self.undo.len().saturating_sub(50);
-            self.undo.drain(..extra);
-        }
+        self.undo.push(steps, tries);
     }
 
     /// Размеры каталогов считаются только для сортировки по размеру.
@@ -640,6 +656,9 @@ impl App {
         }
         if self.preview_key.as_ref().is_none_or(|k| k.path != key.path || k.page != key.page) {
             self.preview_scroll = 0;
+            self.keep_line = None;
+        } else if self.keep_line.is_none() {
+            self.keep_line = self.preview.as_ref().and_then(|p| p.rows.get(self.preview_scroll)).map(|r| r.line);
         }
         self.preview_cancel.cancel();
         self.preview_cancel = CancellationToken::new();
@@ -647,7 +666,7 @@ impl App {
         self.preview_key = Some(key.clone());
         if let Some(i) = self.cache.iter().position(|c| c.0 == key) {
             let c = self.cache.remove(i);
-            self.preview = Some(c.1.clone());
+            self.show_preview(c.1.clone());
             self.cache.push(c);
             return;
         }
@@ -673,8 +692,8 @@ impl App {
         if self.preview_key.as_ref() != Some(&key) {
             return;
         }
-        let p = Arc::new(r.unwrap_or_else(|e| Preview { lines: vec![preview::clean(&e).into()], image: None, pages: None, cost: 0 }));
-        self.preview = Some(p.clone());
+        let p = Arc::new(r.unwrap_or_else(|e| Preview::message(&e)));
+        self.show_preview(p.clone());
         self.cache.push((key, p));
         let cap = self.set.config.preview_cache_mb << 20;
         while self.cache.len() > 1 && self.cache.iter().map(|c| c.1.cost).sum::<usize>() > cap {
@@ -682,16 +701,75 @@ impl App {
         }
     }
 
-    pub fn scroll_preview(&mut self, down: bool) {
-        let Some(p) = self.preview.clone() else { return };
-        if let Some(n) = p.pages {
-            let now = self.page.1;
-            self.page.1 = if down { (now + 1).min(n.saturating_sub(1)) } else { now.saturating_sub(1) };
-            return;
+    fn show_preview(&mut self, p: Arc<Preview>) {
+        self.preview_sel = TextSel::default();
+        if let Some(n) = self.keep_line.take() {
+            self.preview_scroll = p.span(n).start.min(p.lines.len().saturating_sub(self.preview_rows()));
         }
-        let step = (self.areas.preview.height as usize / 2).max(1);
-        let max = p.lines.len().saturating_sub(self.areas.preview.height.saturating_sub(2) as usize);
-        self.preview_scroll = if down { (self.preview_scroll + step).min(max) } else { self.preview_scroll.saturating_sub(step) };
+        self.preview = Some(p);
+    }
+
+    /// Сколько строк превью помещается в окно.
+    fn preview_rows(&self) -> usize {
+        self.areas.preview.height.saturating_sub(2) as usize
+    }
+
+    /// Прокрутка на `by` строк; у края PDF перелистывается страница.
+    pub fn scroll_preview(&mut self, by: isize) {
+        let Some(p) = self.preview.clone() else { return };
+        let max = p.lines.len().saturating_sub(self.preview_rows());
+        let to = self.preview_scroll.saturating_add_signed(by).min(max);
+        if to != self.preview_scroll {
+            self.preview_scroll = to;
+        } else if let Some(n) = p.pages {
+            self.page.1 = self.page.1.saturating_add_signed(by.signum()).min(n.saturating_sub(1));
+        }
+    }
+
+    fn half_page(&self) -> isize {
+        (self.areas.preview.height as isize / 2).max(1)
+    }
+
+    /// Ширина превью в столбцах. Запоминается доля, чтобы пережить изменение размера окна.
+    pub fn resize_preview(&mut self, width: u16) {
+        let total = self.areas.top.width as u32;
+        if total > 0 {
+            let w = crate::ui::preview_width(self.areas.top.width, Some((width.min(total as u16) as u32 * 1000).div_ceil(total) as u16));
+            self.set.layout.preview = Some((w as u32 * 1000).div_ceil(total) as u16);
+        }
+    }
+
+    pub fn save_layout(&mut self) {
+        if let Err(e) = easy_tui_core::config::save_layout(&self.set.dir, &self.set.layout) {
+            self.err(trf!("размер окна не сохранён: {e:#}", "the window size was not saved: {e:#}"));
+        }
+    }
+
+    /// Клавиши превью на весь экран. Список файлов не виден, поэтому операции с ними сюда не проходят.
+    fn act_in_preview(&mut self, a: Action) -> bool {
+        let page = (self.preview_rows() as isize - 1).max(1);
+        let clear = self.set.config.clear_selection_on_move;
+        match a {
+            Action::Up => self.scroll_preview(-1),
+            Action::Down => self.scroll_preview(1),
+            Action::PageUp => self.scroll_preview(-page),
+            Action::PageDown => self.scroll_preview(page),
+            Action::Top => self.preview_scroll = 0,
+            Action::Bottom => {
+                let n = self.preview.as_ref().map_or(0, |p| p.lines.len());
+                self.preview_scroll = n.saturating_sub(self.preview_rows());
+            }
+            Action::Parent | Action::PrevPanel => self.pm().by(-1, clear),
+            Action::EnterDir | Action::NextPanel => self.pm().by(1, clear),
+            Action::Cancel | Action::Quit | Action::ZoomPreview => self.preview_big = false,
+            Action::Open => {
+                self.preview_big = false;
+                return false;
+            }
+            Action::PreviewUp | Action::PreviewDown | Action::Help | Action::Refresh => return false,
+            _ => self.say(tr!("сначала закрой превью: Esc", "close the preview first: Esc")),
+        }
+        true
     }
 
     // ---- сообщения ----
@@ -730,6 +808,12 @@ impl App {
             Msg::Store(gen, d) => self.on_store(gen, d),
             Msg::Tool(gen, d) => self.on_tool(gen, d),
             Msg::Undoable(s) => self.remember(vec![s], 0),
+            Msg::Stamp(gen, s) => {
+                if let Some(c) = self.clip.as_mut().filter(|c| c.gen == gen) {
+                    c.stamp = Some(s);
+                }
+            }
+            Msg::System(f, dest, policy, text) => self.on_system(f, dest, policy, text),
             Msg::Git(id, path, s, took) => {
                 if let Some(p) = self.panels.iter_mut().find(|p| p.id == id && p.git_busy.as_ref().is_some_and(|b| b.0 == path)) {
                     p.git_busy = None;
@@ -906,12 +990,14 @@ impl App {
             if let Some(r) = &self.runner {
                 r.paste(s);
             }
-        } else if self.focus == Focus::Files && self.clip.as_ref().is_some_and(|c| same_text(&c.text, s)) {
+        } else if self.focus == Focus::Files {
             self.chord.clear();
-            self.act(Action::PasteOver);
-        } else {
-            // вне полей ввода текст игнорируем: иначе он сработал бы как набор команд
-            self.say(tr!("в буфере обмена текст, а не файлы easy-tui; файлы вставляет p", "the clipboard holds text, not easy-tui files; p pastes files"));
+            // без доступа к системному буферу (SSH) узнаём только свою вставку
+            if sysclip::available() || self.clip.as_ref().is_some_and(|c| same_text(&c.text, s)) {
+                self.paste(Conflict::Overwrite, Some(s.to_string()));
+            } else {
+                self.say(tr!("в буфере обмена текст, а не файлы", "the clipboard holds text, not files"));
+            }
         }
     }
 
@@ -1110,12 +1196,27 @@ impl App {
             let _ = tx.send(Msg::ClipSize(gen, v.iter().map(size).sum()));
         });
         let text = clip_text(&items);
-        self.clip = Some(Clip { items, cut, size: None, text, gen });
+        self.clip = Some(Clip { items, cut, size: None, text, stamp: None, gen });
     }
 
     // ---- действия ----
 
     pub fn act(&mut self, a: Action) {
+        if self.focus == Focus::Files && self.preview_sel.range.is_some() {
+            // выделенный текст важнее файла под курсором: копируют и снимают выделение сначала с него
+            if a == Action::Copy {
+                let s = self.preview_sel.text.clone();
+                self.preview_sel.range = None;
+                return self.copy_selected(&s);
+            }
+            if a == Action::Cancel {
+                self.preview_sel.range = None;
+                return;
+            }
+        }
+        if self.preview_big && self.act_in_preview(a) {
+            return;
+        }
         if self.act_in_window(a) {
             return;
         }
@@ -1191,8 +1292,22 @@ impl App {
                 self.focus_runner();
             }
             Action::LeaveRunner => {}
-            Action::PreviewDown => self.scroll_preview(true),
-            Action::PreviewUp => self.scroll_preview(false),
+            Action::ZoomPreview => {
+                self.focus = Focus::Files;
+                self.preview_big = true;
+            }
+            Action::PreviewWider | Action::PreviewNarrower => {
+                let (now, total) = (self.areas.preview.width, self.areas.top.width);
+                if now == 0 {
+                    self.say(tr!("окно узкое, превью скрыто; z — на весь экран", "the window is narrow, so the preview is hidden; z shows it full screen"));
+                } else {
+                    let step = (total / 20).max(2);
+                    self.resize_preview(if a == Action::PreviewWider { now + step } else { now.saturating_sub(step) });
+                    self.save_layout();
+                }
+            }
+            Action::PreviewDown => self.scroll_preview(self.half_page()),
+            Action::PreviewUp => self.scroll_preview(-self.half_page()),
             Action::Cut | Action::Copy => {
                 let v = self.panel().targets();
                 if !v.is_empty() {
@@ -1202,22 +1317,21 @@ impl App {
                     if cfg!(windows) {
                         let s = self.clip.as_ref().map(|c| c.text.clone()).unwrap_or_default();
                         self.raw_out = crate::textsel::to_clipboard(&s).unwrap_or_default();
+                    } else if sysclip::available() {
+                        let gen = self.gen;
+                        self.bg(move |tx| {
+                            if let Some(f) = sysclip::read() {
+                                let _ = tx.send(Msg::Stamp(gen, f.stamp));
+                            }
+                        });
                     }
                     self.pm().sel.clear();
                     self.say(format!("{}: {n}", if a == Action::Cut { tr!("вырезано", "cut") } else { tr!("скопировано", "copied") }));
                 }
             }
             Action::PasteOver | Action::PasteNew => {
-                let Some(c) = &self.clip else {
-                    self.say(tr!("буфер пуст", "the clipboard is empty"));
-                    return;
-                };
                 let policy = if a == Action::PasteOver { Conflict::Overwrite } else { Conflict::Rename };
-                let job = Job::Paste { items: c.items.clone(), dest: self.panel().path.clone(), cut: c.cut, policy };
-                if c.cut {
-                    self.clip = None;
-                }
-                self.submit(job);
+                self.paste(policy, None);
             }
             Action::Create => self.input(tr!("Создать: файл или каталог/", "New: file or folder/"), Edit::default(), Purpose::Create),
             Action::Rename => {
@@ -1263,9 +1377,15 @@ impl App {
             }
             Action::Undo => match self.undo.last() {
                 None => self.say(tr!("отменять нечего", "nothing to undo")),
-                Some((v, _)) => {
-                    let lines = v.iter().rev().flat_map(|s| s.lines()).collect();
-                    self.modal = Some(Modal::Confirm { title: undo::title(v).into(), lines, yes: Yes::Undo });
+                Some(e) => {
+                    let lines = e.steps.iter().rev().flat_map(|s| s.lines()).collect();
+                    let mut title = undo::title(&e.steps).to_string();
+                    if e.old {
+                        // действие из прошлого запуска легко забыть, поэтому с датой
+                        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(e.time.max(0) as u64);
+                        title += &format!(" · {}", preview::fmt_time(Some(t)));
+                    }
+                    self.modal = Some(Modal::Confirm { title, lines, yes: Yes::Undo });
                 }
             },
             Action::DiskUsage => self.open_usage(self.cwd(), None),
@@ -1426,6 +1546,51 @@ impl App {
                     self.modal = Some(Modal::Confirm { title: trf!("Прервать операции ({n}) и выйти", "Cancel operations ({n}) and quit"), lines, yes: Yes::Quit });
                 }
             }
+        }
+    }
+
+    /// Вставка: свой буфер или системный, смотря куда копировали позже. `text` — что прислал терминал.
+    fn paste(&mut self, policy: Conflict, text: Option<String>) {
+        let dest = self.cwd();
+        if !sysclip::available() {
+            return self.paste_own(dest, policy);
+        }
+        self.bg(move |tx| {
+            let f = sysclip::read().map(|mut f| {
+                f.items.retain(|p| p.symlink_metadata().is_ok());
+                f
+            });
+            let _ = tx.send(Msg::System(f.filter(|f| !f.items.is_empty()), dest, policy, text));
+        });
+    }
+
+    fn paste_own(&mut self, dest: PathBuf, policy: Conflict) {
+        let Some(c) = &self.clip else {
+            self.say(tr!("буфер пуст", "the clipboard is empty"));
+            return;
+        };
+        let job = Job::Paste { items: c.items.clone(), dest, cut: c.cut, policy };
+        if c.cut {
+            self.clip = None;
+        }
+        self.submit(job);
+    }
+
+    fn on_system(&mut self, f: Option<Files>, dest: PathBuf, policy: Conflict, text: Option<String>) {
+        let own = self.clip.as_ref().is_some_and(|c| text.as_ref().is_none_or(|t| same_text(&c.text, t)));
+        // те же файлы лежали в системном буфере ещё до копирования в easy-tui
+        let stale = |f: &Files| self.clip.as_ref().is_some_and(|c| c.stamp.as_ref() == Some(&f.stamp));
+        match f.filter(|f| !stale(f) && text.as_ref().is_none_or(|t| sysclip::mentions(t, f))) {
+            Some(f) => {
+                self.say(trf!("вставка из системного буфера, объектов: {}", "pasting from the system clipboard, items: {}", f.items.len()));
+                if f.cut {
+                    self.bg(|_| sysclip::clear());
+                }
+                self.submit(Job::Paste { items: f.items, dest, cut: f.cut, policy });
+            }
+            None if own || text.is_none() => self.paste_own(dest, policy),
+            // вне полей ввода текст игнорируем: иначе он сработал бы как набор команд
+            None => self.say(tr!("в буфере обмена текст, а не файлы", "the clipboard holds text, not files")),
         }
     }
 
@@ -1950,12 +2115,14 @@ impl App {
                 self.submit(Job::Trash(v));
             }
             Yes::Quit => self.quit = true,
-            Yes::Undo => {
-                if let Some((v, tries)) = self.undo.pop() {
-                    let t = self.submit(Job::Undo(v));
-                    self.undoing.push((t.id, tries));
+            Yes::Undo => match self.undo.take() {
+                Taken::Entry(e) => {
+                    let t = self.submit(Job::Undo(e.steps));
+                    self.undoing.push((t.id, e.tries));
                 }
-            }
+                Taken::Gone => self.say(tr!("это уже отменено в другом окне easy-tui", "already undone in another easy-tui window")),
+                Taken::Empty => {}
+            },
             Yes::Forget(name, nfs) => self.forget_store(name, nfs),
             Yes::Receive(tx) => {
                 let _ = tx.send(true);
@@ -2031,6 +2198,12 @@ impl App {
             }
         }
         self.tasks.shutdown(Duration::from_secs(5));
+        // прерванные операции успели сделать часть: её можно будет вернуть после запуска
+        for t in self.tasks.tasks.clone() {
+            if !t.active() && !self.staging.iter().any(|s| s.0 == t.id) {
+                self.remember(t.take_undo(), 0);
+            }
+        }
         for (_, d) in self.staging.drain(..) {
             let _ = std::fs::remove_dir_all(d);
         }

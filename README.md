@@ -97,6 +97,8 @@ Icons need a [Nerd Font](https://www.nerdfonts.com) selected in your terminal. W
 | `i u` `i d` `i c` `i s` `i p` | disk usage, duplicate files, checksums, sync, permissions |
 | `` ` ``, `Ctrl+]` or `F12` | built-in terminal, return from it |
 | `J` `K` | scroll the preview, turn PDF pages |
+| `+` `-` | wider or narrower preview; you can also drag its border with the mouse |
+| `z` | full-screen preview: `↑` `↓` scroll, `←` `→` switch files, `Esc` goes back |
 
 In the side windows the same keys act on the window itself: in Processes `d` cancels or removes a task, `D` clears finished ones and `Enter` shows the error; in Clipboard `d` removes an item; in Pinned `J`/`K` change the order.
 
@@ -120,7 +122,7 @@ All of them start with `i`. Lists and checkboxes work with the mouse too.
 - **`i s`: sync.** Copies files that are missing or older in the next panel. You see the list first; `Enter` starts, `Tab` swaps direction. Nothing is deleted, and files that are newer in the destination are left alone unless you mark them. Files of the same size count as identical if the source is not newer.
 - **`i p`: permissions and owner** (not on Windows). Toggle boxes with Space or the mouse, or type digits: `7` `5` `5`. “And everything inside” does not make ordinary files executable and keeps folders accessible.
 
-**Undo, `u`,** first shows what will be restored. It remembers the last 50 actions until you quit. Permanent deletion (`D`), copying and pastes that replaced existing files cannot be undone.
+**Undo, `u`,** first shows what will be restored. It remembers the last 50 actions for a month, even after you restart the program: file names are stored in `undo.json`, which only you can read (on Linux in `~/.local/state/easy-tui`, on macOS in `~/Library/Application Support/easy-tui`, on Windows in `%LOCALAPPDATA%\easy-tui`). Permanent deletion (`D`), copying and pastes that replaced existing files cannot be undone.
 
 **Git:** inside a repository the branch is shown next to the path, and files are marked `M` modified, `?` new, `A` added, `U` conflict. Turn it off with `git_status = false`.
 
@@ -167,6 +169,8 @@ On your own computer this works in any terminal (Linux needs `wl-copy`, `xclip` 
 
 ### Good to know
 
+- **Copy text from the preview with the mouse:** hold the button and select, and the text is on the clipboard when you let go. Double-click takes a word, triple-click a line. Line numbers and visual line breaks are left out, tabs are kept. This does not work for images or for PDF pages shown as images. `preview_wrap = false` turns off line wrapping.
+- **Files copied in Explorer, Finder or a Linux file manager** can be pasted with `Ctrl+v` or `p`. If you copied something in easy-tui later, that is pasted instead. On Linux this needs `xclip` or `wl-clipboard`. It does not work over SSH.
 - **On Windows the terminal handles `Ctrl+v` itself,** so `Ctrl+c` and `Ctrl+x` put the paths of the selected files on the system clipboard, and easy-tui recognizes them when you paste. Any other pasted text never runs commands.
 - **`Ctrl+v` merges folders:** files with the same name are replaced, the others stay.
 - When moving between disks, the original is removed only after the size of the copy is checked; `verify_content = true` compares the bytes.

@@ -162,7 +162,7 @@ impl Runner {
         let mut p = self.parser.lock().unwrap();
         let at = (textsel::top(&mut p) + y as usize, x);
         if press {
-            self.sel.press(&mut p, at);
+            self.sel.press(&mut *p, at);
         } else {
             self.sel.drag(at);
         }
@@ -171,7 +171,7 @@ impl Runner {
     /// Кнопка отпущена; возвращает выделенный текст.
     pub fn select_end(&mut self) -> Option<String> {
         *self.hold.lock().unwrap() = None;
-        self.sel.release(&mut self.parser.lock().unwrap())
+        self.sel.release(&mut *self.parser.lock().unwrap())
     }
 
     pub fn key(&self, k: Key) {

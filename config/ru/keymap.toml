@@ -28,6 +28,9 @@ focus_processes    = ["P"]  # Окно Processes
 toggle_runner      = ["`"]  # Встроенный терминал
 zoom_runner        = ["Z"]  # Терминал на весь экран и обратно
 leave_runner       = ["ctrl+]", "f12"]  # Вернуться из терминала в easy-tui
+zoom_preview       = ["z"]  # Превью на весь экран и обратно
+preview_wider      = ["+", "="]  # Окно превью шире
+preview_narrower   = ["-"]  # Окно превью уже
 preview_down       = ["J"]  # Прокрутить превью или PDF вперёд
 preview_up         = ["K"]  # Прокрутить превью или PDF назад
 

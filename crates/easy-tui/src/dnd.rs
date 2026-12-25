@@ -200,7 +200,7 @@ pub fn uri_list(items: &[PathBuf]) -> String {
 }
 
 /// `None` для строк не вида `file://`: номера строк при этом важно сохранить.
-fn from_uri(s: &str) -> Option<PathBuf> {
+pub fn from_uri(s: &str) -> Option<PathBuf> {
     let r = s.strip_prefix("file://")?;
     let r = &r.as_bytes()[r.find('/')?..]; // имя узла не нужно
     let (mut out, mut i) = (Vec::new(), 0);

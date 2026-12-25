@@ -30,6 +30,7 @@ verify_content = false       # при переносе между дисками
 
 preview_text_kb = 256
 preview_line_numbers = true
+preview_wrap = true          # длинные строки переносятся
 preview_cache_mb = 64
 media_thumbnails = true      # кадр из видео и обложка аудио
 

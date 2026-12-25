@@ -85,9 +85,13 @@ pub fn draw(f: &mut Frame, a: &mut App) {
         return;
     }
     let [main, foot] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(full);
+    a.preview_big &= a.focus == Focus::Files;
     if a.runner_view == RunnerView::Full && a.runner.is_some() {
         a.areas.runner = main;
         runner(f, a, main);
+    } else if a.preview_big {
+        a.areas.preview = main;
+        preview(f, a, main);
     } else {
         layout(f, a, main);
     }
@@ -95,6 +99,15 @@ pub fn draw(f: &mut Frame, a: &mut App) {
     chords(f, a, foot);
     modal(f, a, main);
     drag(f, a);
+}
+
+/// Ширина превью; `part` — выбранная пользователем доля в тысячных.
+pub fn preview_width(total: u16, part: Option<u16>) -> u16 {
+    match part {
+        _ if total < 60 => 0,
+        None => (total / 3).max(28),
+        Some(p) => ((total as u32 * p.min(1000) as u32 / 1000) as u16).clamp(16, total - 24),
+    }
 }
 
 fn layout(f: &mut Frame, a: &mut App, main: Rect) {
@@ -119,7 +132,8 @@ fn layout(f: &mut Frame, a: &mut App, main: Rect) {
     let run_h = if split { rest.height * 2 / 5 } else { 0 };
     let [top, run, bottom] =
         Layout::vertical([Constraint::Min(3), Constraint::Length(run_h), Constraint::Length(bottom_h)]).areas(rest);
-    let prev_w = if top.width >= 60 { (top.width / 3).max(28) } else { 0 };
+    let prev_w = preview_width(top.width, a.set.layout.preview);
+    a.areas.top = top;
     let [files, prev] = Layout::horizontal([Constraint::Min(1), Constraint::Length(prev_w)]).areas(top);
     a.areas.preview = prev;
     panels(f, a, files);
@@ -373,18 +387,27 @@ fn preview(f: &mut Frame, a: &mut App, r: Rect) {
     let p = a.pal.clone();
     let name = a.preview_key.as_ref().and_then(|k| k.path.file_name()).map_or(String::new(), |n| clean(&n.to_string_lossy()));
     let head = if name.is_empty() { "Preview".into() } else { fit(&name, r.width.saturating_sub(8) as usize).trim_end().to_string() };
-    let inner = frame(f, r, title(a.icons.pick("\u{f06e}", "", ""), &head, false, &p), None, false, &p);
+    let on = a.preview_big || a.resizing;
+    let hint = a.preview_big.then(|| Line::styled(tr!(" Esc — назад, ↑↓ — прокрутка, ←→ — другой файл ", " Esc to go back, ↑↓ to scroll, ←→ for another file "), Style::new().fg(p.muted)));
+    let inner = frame(f, r, title(a.icons.pick("\u{f06e}", "", ""), &head, on, &p), hint, on, &p);
     let Some(v) = a.preview.clone() else { return };
     if a.preview_key.is_some() && a.preview_since.elapsed() > Duration::from_millis(250) && !a.preview_ready() {
         put(f, inner, 0, Line::styled(tr!(" загрузка…", " loading…"), Style::new().fg(p.muted)));
         return;
     }
     let h = inner.height as usize;
-    let mark = reveal(a, &v.lines, h);
+    let found = reveal(a, &v, h);
+    let sel = a.preview_sel.range.map(crate::textsel::ordered);
     for (i, l) in v.lines.iter().skip(a.preview_scroll).take(h).enumerate() {
+        let n = a.preview_scroll + i;
         put(f, inner, i, l.clone());
-        if mark == Some(a.preview_scroll + i) {
-            f.buffer_mut().set_style(Rect { y: inner.y + i as u16, height: 1, ..inner }, Style::new().bg(p.cursor));
+        let line = Rect { y: inner.y + i as u16, height: 1, ..inner };
+        if found.as_ref().is_some_and(|r| r.contains(&n)) {
+            f.buffer_mut().set_style(line, Style::new().bg(p.cursor));
+        }
+        if let Some(c) = sel.and_then(|s| v.marked(n, s)) {
+            let area = Rect { x: inner.x.saturating_add(c.start), width: c.end - c.start, ..line }.intersection(inner);
+            f.buffer_mut().set_style(area, Style::new().fg(p.panel).bg(p.yellow));
         }
     }
     if let Some(img) = &v.image {
@@ -401,9 +424,9 @@ fn preview(f: &mut Frame, a: &mut App, r: Rect) {
     }
 }
 
-/// Прокручивает превью к строке, найденной поиском, и возвращает её номер для подсветки.
+/// Прокручивает превью к строке, найденной поиском, и возвращает её место для подсветки.
 /// Там, где нет номеров строк (Markdown, документы), превью остаётся в начале.
-fn reveal(a: &mut App, lines: &[Line], h: usize) -> Option<usize> {
+fn reveal(a: &mut App, v: &crate::preview::Preview, h: usize) -> Option<std::ops::Range<usize>> {
     let here = a.preview_ready() && a.preview_key.as_ref().map(|k| &k.path) == a.reveal.as_ref().map(|r| &r.0);
     let r = a.reveal.as_mut()?;
     if !here {
@@ -412,13 +435,14 @@ fn reveal(a: &mut App, lines: &[Line], h: usize) -> Option<usize> {
         }
         return None;
     }
-    let i = r.1 - 1;
-    let numbered = lines.get(i)?.spans.first().is_some_and(|s| s.content.trim() == r.1.to_string());
-    if numbered && !r.2 {
-        a.preview_scroll = i.saturating_sub(h / 3).min(lines.len().saturating_sub(h));
+    let num = r.1.to_string();
+    let is_it = |i: &usize| v.rows[*i].skip > 0 && v.lines[*i].spans.first().is_some_and(|s| s.content.trim() == num);
+    let at = (0..v.rows.len()).find(is_it).map(|i| v.span(v.rows[i].line));
+    if let Some(at) = at.as_ref().filter(|_| !r.2) {
+        a.preview_scroll = at.start.saturating_sub(h / 3).min(v.lines.len().saturating_sub(h));
     }
     r.2 = true;
-    numbered.then_some(i)
+    at
 }
 
 fn processes(f: &mut Frame, a: &mut App, r: Rect) {
@@ -534,7 +558,7 @@ fn runner(f: &mut Frame, a: &mut App, r: Rect) {
     let inner = frame(f, r, title(a.icons.pick("\u{f489}", "", ""), &format!("Runner: {head}"), on, &p), hint, on, &p);
     rn.resize((inner.height, inner.width));
     let mut parser = rn.parser.lock().unwrap();
-    rn.sel.check(&mut parser);
+    rn.sel.check(&mut *parser);
     let top = crate::textsel::top(&mut parser);
     let marked = rn.sel.range.map(crate::textsel::ordered);
     let s = parser.screen();
@@ -1071,5 +1095,12 @@ mod tests {
         let l = "x".repeat(25);
         assert_eq!(wrap(&format!("ссылка {l}"), 10).concat(), format!("ссылка{l}"));
         assert!(wrap("", 10).is_empty());
+    }
+
+    #[test]
+    fn preview_width_keeps_room_for_files() {
+        use super::preview_width;
+        assert_eq!([preview_width(59, Some(500)), preview_width(120, None), preview_width(70, None)], [0, 40, 28]);
+        assert_eq!([preview_width(100, Some(0)), preview_width(100, Some(1000)), preview_width(100, Some(500))], [16, 76, 50]);
     }
 }

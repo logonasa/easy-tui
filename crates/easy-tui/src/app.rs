@@ -21,6 +21,7 @@ use easy_tui_core::archive::{self, Compress, Extract, ExtractTo};
 use easy_tui_core::config::{RunMode, Settings};
 use easy_tui_core::entry::{self, Entry, Sort, SortBy};
 use easy_tui_core::fsops::Conflict;
+use easy_tui_core::eject::Drive;
 use easy_tui_core::folders::Folder;
 use easy_tui_core::keymap::{info, Action, Bind, Code, Key, Step};
 use easy_tui_core::places::{self, Place};
@@ -70,6 +71,9 @@ pub enum Msg {
     Folders(u64, Vec<Folder>),
     Diff(u64, Result<diff::Outcome, String>),
     KeysChanged,
+    /// Что спросить перед извлечением; чем оно закончилось.
+    EjectAsk(Result<(String, Drive), String>),
+    Ejected(String, Result<(), String>),
     /// Приняты файлы из другого окна.
     Dropped { dest: PathBuf, items: Vec<PathBuf>, staging: Option<PathBuf> },
     TypePaths(Vec<PathBuf>),
@@ -140,6 +144,8 @@ pub enum Yes {
     Undo,
     /// Забыть подключение к хранилищу: имя и признак NFS.
     Forget(String, bool),
+    /// Извлечь диск с этим именем.
+    Eject(String, Drive),
     /// Начать приём файлов. Закрытое окно означает отказ.
     Receive(std::sync::mpsc::Sender<bool>),
 }
@@ -670,6 +676,15 @@ impl App {
         let v: Vec<_> = self.panels.iter().map(|p| (p.id, p.path.clone(), p.dir_mtime)).collect();
         let st = self.storage.clone();
         let (dir, keys) = (self.set.dir.clone(), self.keys_time);
+        if disks {
+            // отдельно: медленное хранилище не должно задерживать остальное
+            let st = st.clone();
+            self.bg(move |tx| {
+                if st.measure() {
+                    let _ = tx.send(Msg::Disks(places::disks().into_iter().chain(st.places()).collect()));
+                }
+            });
+        }
         self.bg(move |tx| {
             if crate::commands::keys_time(&dir) != keys {
                 let _ = tx.send(Msg::KeysChanged);
@@ -871,6 +886,12 @@ impl App {
             Msg::Preview { key, result } => self.on_preview(key, result),
             Msg::Task(t) => self.on_task(t),
             Msg::Disks(d) => {
+                // о новой беде говорим один раз, дальше она видна в строке хранилища
+                let known: Vec<&PathBuf> = self.disks.iter().filter(|x| x.problem.is_some()).map(|x| &x.path).collect();
+                let new = d.iter().find(|x| x.problem.is_some() && !known.contains(&&x.path)).and_then(|x| x.problem.clone());
+                if let Some(s) = new {
+                    self.err(s);
+                }
                 self.disks = d;
                 self.side = self.side.min(self.side_items().len().saturating_sub(1));
             }
@@ -953,6 +974,8 @@ impl App {
             Msg::Folders(gen, v) => self.on_folders(gen, v),
             Msg::Diff(gen, r) => self.on_diff(gen, r),
             Msg::KeysChanged => self.reload_keys(),
+            Msg::EjectAsk(r) => self.ask_eject(r),
+            Msg::Ejected(name, r) => self.on_ejected(name, r),
             Msg::Say(s) => {
                 if self.receiving.is_some() {
                     self.say(s);
@@ -1110,7 +1133,9 @@ impl App {
         let pin = |p: &PathBuf| Place {
             name: p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned()),
             path: p.clone(),
-            space: None,
+            kind: String::new(),
+            space: Default::default(),
+            problem: None,
         };
         let s = self.standard.iter().cloned().map(|p| (Section::Standard, p));
         let pins = self.set.pins.pins.iter().map(|p| (Section::Pinned, pin(p)));
@@ -1118,14 +1143,15 @@ impl App {
         s.chain(pins).chain(d).collect()
     }
 
-    /// Строки боковой панели: `None` — заголовок секции.
+    /// Строки боковой панели: `None` — заголовок секции. Диск занимает две строки, если все помещаются.
     pub fn side_rows(&self) -> Vec<Option<usize>> {
         let (s, p, d) = (self.standard.len(), self.set.pins.pins.len(), self.disks.len());
         let mut v: Vec<Option<usize>> = (0..s).map(Some).collect();
         v.push(None);
         v.extend((s..s + p).map(Some));
         v.push(None);
-        v.extend((s + p..s + p + d).map(Some));
+        let lines = if v.len() + d * 2 + 2 <= self.areas.sidebar.height as usize { 2 } else { 1 };
+        v.extend((s + p..s + p + d).flat_map(|i| std::iter::repeat_n(Some(i), lines)));
         v
     }
 
@@ -1608,6 +1634,7 @@ impl App {
                 self.poll(true);
             }
             Action::EditKeys => self.edit_keys(),
+            Action::Eject => self.open_eject(),
             Action::Help => self.open_help(),
             Action::Quit => {
                 let n = self.tasks.active();
@@ -2216,6 +2243,7 @@ impl App {
 
     fn confirmed(&mut self, y: Yes) {
         match y {
+            Yes::Eject(name, d) => self.do_eject(name, d),
             Yes::Delete(v) => {
                 self.pm().sel.clear();
                 self.submit(Job::Delete(v));
@@ -2395,6 +2423,9 @@ pub fn create(dir: &Path, s: &str) -> anyhow::Result<PathBuf> {
     let rel = Path::new(s);
     if rel.components().next().is_none() || !rel.components().all(|c| matches!(c, Component::Normal(_))) {
         anyhow::bail!("{}", trf!("недопустимое имя «{s}»", "invalid name “{s}”"));
+    }
+    if let Some(why) = storage::refuses_files(dir).filter(|_| !is_dir && rel.components().count() == 1) {
+        anyhow::bail!("{why}");
     }
     let p = dir.join(rel);
     if p.symlink_metadata().is_ok() {

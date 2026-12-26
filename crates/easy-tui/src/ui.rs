@@ -15,6 +15,7 @@ use easy_tui_core::archive::{ExtractTo, FORMATS};
 use easy_tui_core::entry::human_size;
 use easy_tui_core::arcfs;
 use easy_tui_core::keymap::Action;
+use easy_tui_core::places::{self, Space};
 use easy_tui_core::storage::{self, How, KINDS};
 use easy_tui_core::tasks::{Kind, Status};
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -155,6 +156,36 @@ fn layout(f: &mut Frame, a: &mut App, main: Rect) {
     }
 }
 
+/// Вторая строка диска: полоска и «занято/всего».
+fn disk_space(pl: &places::Place, w: usize, sel: bool, ic: Icons, p: &Palette) -> Line<'static> {
+    let bg = Style::new().bg(if sel { p.cursor } else { p.panel });
+    let words = match pl.space {
+        Space::Known { used, total, .. } => {
+            let size = format!("{}/{}", human_size(used), human_size(total));
+            let part = used as f64 / total.max(1) as f64;
+            let color = match part {
+                x if x >= 0.9 => p.red,
+                x if x >= 0.75 => p.yellow,
+                _ => p.green,
+            };
+            let long = w.saturating_sub(4 + size.width().max(10)).min(40);
+            // занятое видно, даже если его совсем мало
+            let full = ((part * long as f64).round() as usize).max((used > 0) as usize).min(long);
+            return Line::from(vec![
+                Span::styled("   ", bg),
+                Span::styled(ic.pick("━", "━", "=").repeat(full), bg.fg(color)),
+                Span::styled(ic.pick("╌", "╌", "-").repeat(long - full), bg.fg(p.border)),
+                Span::styled(format!("{size:>n$}", n = w.saturating_sub(3 + long)), bg.fg(p.muted)),
+            ]);
+        }
+        Space::Used(n) => trf!("занято {}", "{} used", human_size(n)),
+        Space::NoLimit => tr!("без лимита", "no limit").into(),
+        Space::Wait => "…".into(),
+        Space::Unknown => tr!("размер неизвестен", "size unknown").into(),
+    };
+    Line::styled(fit(&format!("   {words}"), w), bg.fg(p.muted))
+}
+
 fn sidebar(f: &mut Frame, a: &mut App, r: Rect) {
     let (p, on, ic) = (a.pal.clone(), a.focus == Focus::Sidebar, a.icons);
     let badge = if a.set.config.pixel_badge && ic != Icons::Ascii { "▟▀▙" } else { ic.pick("\u{f07c}", "▣", "#") };
@@ -184,20 +215,33 @@ fn sidebar(f: &mut Frame, a: &mut App, r: Rect) {
             }
             Some(i) => {
                 let (sec, pl) = &items[*i];
+                let sel = on && *i == a.side;
+                if n > 0 && rows[n - 1] == *row {
+                    if n >= off {
+                        put(f, inner, n - off, disk_space(pl, w, sel, ic, &p));
+                    }
+                    continue;
+                }
                 let icon = match sec {
                     Section::Standard => ic.place(&pl.name),
                     Section::Pinned => ic.pick("\u{f07b}", "▸", "/"),
                     Section::Disks if storage::is_remote(&pl.path) => ic.pick("\u{f0c2}", "☁", "~"),
                     Section::Disks => ic.pick("\u{f0a0}", "◉", "o"),
                 };
-                let sel = on && *i == a.side;
                 let here = pl.path == *cwd;
-                let c = if here { p.yellow } else { p.fg };
+                let kind = if pl.kind.is_empty() { String::new() } else { format!(" {}", clean(&pl.kind).chars().take(9).collect::<String>()) };
+                let name = w.saturating_sub(2 + icon.width() + kind.width());
+                let c = match () {
+                    _ if pl.problem.is_some() => p.red,
+                    _ if here => p.yellow,
+                    _ => p.fg,
+                };
                 let st = Style::new().fg(c).bg(if sel { p.cursor } else { p.panel });
                 Line::from(vec![
                     Span::styled(if sel || here { ">" } else { " " }, st.fg(p.orange)),
                     Span::styled(format!("{icon} "), st.fg(p.blue)),
-                    Span::styled(fit(&clean(&pl.name), w.saturating_sub(2 + icon.width())), st),
+                    Span::styled(fit(&clean(&pl.name), name), st),
+                    Span::styled(kind, st.fg(p.muted)),
                 ])
             }
         };
@@ -670,9 +714,9 @@ fn footer(f: &mut Frame, a: &App, r: Rect) {
         let mut path = pn.path.display().to_string();
         if a.focus == Focus::Sidebar {
             if let Some((_, x)) = a.side_items().get(a.side) {
-                path = x.path.display().to_string();
-                if let Some((free, all)) = x.space {
-                    path += &trf!("  свободно {} из {}", "  {} free of {}", human_size(free), human_size(all));
+                path = x.problem.clone().unwrap_or_else(|| x.path.display().to_string());
+                if let Space::Known { free, total, .. } = x.space {
+                    path += &trf!("  свободно {} из {}", "  {} free of {}", human_size(free), human_size(total));
                 }
             }
         }
@@ -680,7 +724,7 @@ fn footer(f: &mut Frame, a: &App, r: Rect) {
         let hint = match a.focus {
             Focus::Files if arcfs::holds(&pn.path) => tr!("внутри архива · Ctrl+C копировать · E распаковать всё", "inside an archive · Ctrl+C copy · E extract all"),
             Focus::Files => "",
-            Focus::Sidebar => tr!("Enter перейти · d открепить · J/K переставить · Esc назад", "Enter open · d unpin · J/K reorder · Esc back"),
+            Focus::Sidebar => tr!("Enter перейти · F2 извлечь · d открепить · J/K переставить · Esc назад", "Enter open · F2 eject · d unpin · J/K reorder · Esc back"),
             Focus::Processes => tr!("Enter подробности · d отменить/убрать · D очистить · P развернуть · Esc назад", "Enter details · d cancel/remove · D clear · P expand · Esc back"),
             Focus::Clipboard => tr!("d убрать · D очистить · c скрыть · Esc назад", "d remove · D clear · c hide · Esc back"),
             Focus::Runner => tr!("клавиши уходят в терминал", "keys go to the terminal"),

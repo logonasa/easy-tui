@@ -145,6 +145,7 @@ const LABELS: &[(&str, &str)] = &[
     ("Частые папки", "Frequent folders"),
     ("Настроить клавиши и свои команды", "Edit keys and your own commands"),
     ("Свои команды", "Your commands"),
+    ("Безопасно извлечь флешку или диск", "Safely eject a drive"),
     ("Открыть как папку, без распаковки", "Open as a folder, without extracting"),
     ("Распаковать…", "Extract…"),
     ("Открыть в другой программе", "Open in another app"),

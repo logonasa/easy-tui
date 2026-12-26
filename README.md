@@ -94,6 +94,7 @@ Icons need a [Nerd Font](https://www.nerdfonts.com) selected in your terminal. W
 | `g s` | network and cloud storage |
 | `g f` | frequent folders: type a few letters to go there |
 | `g k` | edit keys and your own commands |
+| `F2` | safely eject a USB stick or external drive |
 | `s s` `s c` `s z` `s n` | sort by modification time, creation time, size, name |
 | `g h` `g d` `g c` `g Space` `g g` `G` | home, downloads, configuration, go to a path, top, bottom |
 | `Enter` on an archive | open it as a folder, extract it or open it in another app; `→` opens it right away |
@@ -161,7 +162,7 @@ All of them start with `i`. Lists and checkboxes work with the mouse too.
 
 ### Storage
 
-`g s` lists your connections. A connected storage is an ordinary folder, so previews, copying, search and the terminal all work in it. It appears in the sidebar; `↑3` next to its name means that three files are still uploading.
+`g s` lists your connections. A connected storage is an ordinary folder, so previews, copying, search and the terminal all work in it. It appears in the sidebar; `↑3` next to its name means that three files are still uploading. A red name with `!1` means a file still fails after five attempts; select the storage in the sidebar to see which one at the bottom of the screen. S3 keeps files only inside buckets, so easy-tui puts folders at its top level, but not files.
 
 | Key | Action |
 |---|---|
@@ -203,6 +204,8 @@ On your own computer this works in any terminal (Linux needs `wl-copy`, `xclip` 
 ### Good to know
 
 - **easy-tui starts with the panels from last time,** with the same folders and sorting. `easy-tui folder` or `easy-tui .` opens just that folder and leaves the saved panels alone. Turn it off with `restore_panels = false`.
+- **Disks and storage in the sidebar** show their file system, used space and total size. The bar is green, yellow from 75% and red from 90%. S3 has no total size, and FTP and some WebDAV servers do not report one. Storage is checked once a minute. In a short window each disk takes one line, without the bar.
+- **`F2` ejects the drive** selected in the sidebar, or the one you are browsing. easy-tui asks first and warns you if the same device has other volumes, because they are ejected too. The system disk cannot be ejected. If the drive is in use, Linux and macOS show by which program. On Windows this works for USB drives; on FreeBSD it is not available.
 - **Frequent folders, `g f`,** are remembered automatically once you stay in a folder for a couple of seconds. The more often and recently you visit, the higher they are. `Delete` removes one from the list. The lists of folders and panels are stored next to `undo.json`, and only you can read them.
 - **Copy text from the preview with the mouse:** hold the button and select, and the text is on the clipboard when you let go. Double-click takes a word, triple-click a line. Line numbers and visual line breaks are left out, tabs are kept. This does not work for images or for PDF pages shown as images. `preview_wrap = false` turns off line wrapping.
 - **Files copied in Explorer, Finder or a Linux file manager** can be pasted with `Ctrl+v` or `p`. If you copied something in easy-tui later, that is pasted instead. On Linux this needs `xclip` or `wl-clipboard`. It does not work over SSH.

@@ -91,6 +91,7 @@ follow_link        = ["g l"]  # Follow symlink
 # Other
 pin                = ["m"]  # Pin or unpin folder
 toggle_hidden      = ["."]  # Hidden files
+eject              = ["f2"]  # Safely eject a drive
 refresh            = ["f5"]  # Refresh folder
 edit_keys          = ["g k"]  # Edit keys and your own commands
 help               = ["f1"]  # All commands and keys

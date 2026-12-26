@@ -1,13 +1,11 @@
 A terminal file manager with previews, panels and background operations. English and Russian interface.
 
-## What's new in 0.6.0
+## What's new in 0.7.0
 
-- **Archives as folders.** Press `Enter` on an archive to open it without extracting, extract it, or open it in another app. Copy out just the files you need with `Ctrl+C` and `Ctrl+V`.
-- **Your own commands on any keys (`g k`).** One line such as `"x d" = "df -Th"` is enough, and it works as soon as you save the file.
-- **`F1` runs commands** and finds them by similar words: "zip" finds "Compress".
-- **Frequent folders (`g f`).** Type a few letters to jump to a folder you use often.
-- **File comparison (`i f`).** Compare two marked files, or one file with the last git commit.
-- **Panels from last time open at startup.** Turn it off with `restore_panels = false`.
+- **Disks in the sidebar show their file system, used space and total size.** The bar turns yellow at 75% and red at 90%. This works for USB drives and for connected storage such as SMB, NFS, SFTP and cloud drives, if the server reports its size.
+- **Safe ejection (`F2`).** easy-tui asks first and warns you if the same device has other volumes. If the drive is in use, Linux and macOS show by which program.
+- **Stuck uploads are visible.** If a file cannot be uploaded to a storage, the storage name turns red and easy-tui tells you which file and what to do.
+- **Files can no longer be pasted at the top level of S3,** where only buckets are allowed. They used to wait in the upload queue forever.
 
 ## Downloads
 
@@ -30,13 +28,11 @@ For Linux and FreeBSD, `x86_64` and `amd64` mean Intel/AMD, `aarch64` means ARM.
 
 ---
 
-## Что нового в 0.6.0
+## Что нового в 0.7.0
 
-- **Архив как папка.** `Enter` на архиве предлагает открыть его без распаковки, распаковать или отдать другой программе. Нужные файлы копируются через `Ctrl+C` и `Ctrl+V`.
-- **Свои команды на клавишах (`g k`).** Достаточно строки вроде `"x d" = "df -Th"`, она работает сразу после сохранения файла.
-- **`F1` запускает команды** и находит их по похожим словам: «упаковать» приведёт к «Сжать».
-- **Частые папки (`g f`).** Пара букв, и вы в нужной папке.
-- **Сравнение файлов (`i f`).** Два отмеченных файла или файл с последним коммитом git.
-- **При запуске открываются панели прошлого раза.** Отключается: `restore_panels = false`.
+- **У дисков в боковой панели видны файловая система, занятое место и общий размер.** Полоска желтеет с 75% и краснеет с 90%. Работает для флешек и для подключённых хранилищ: SMB, NFS, SFTP, облачных дисков, если сервер сообщает размер.
+- **Безопасное извлечение (`F2`).** Программа спросит подтверждение и предупредит, если на том же устройстве есть другие разделы. Если диск занят, на Linux и macOS видно, какой программой.
+- **Видно, что застряло при выгрузке.** Если файл не загружается в хранилище, имя хранилища краснеет, а программа подсказывает, какой это файл и что делать.
+- **В корень S3 больше нельзя вставить файл:** там бывают только бакеты, и файл вечно висел бы в очереди.
 
 **Windows:** для картинок нужен Windows Terminal 1.22 или новее. **macOS:** после установки один раз выполните команду `xattr` из списка выше.

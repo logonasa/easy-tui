@@ -6,12 +6,106 @@ use std::path::{Path, PathBuf};
 pub struct Place {
     pub name: String,
     pub path: PathBuf,
-    /// Свободно и всего, байт.
-    pub space: Option<(u64, u64)>,
+    /// Файловая система диска или вид хранилища.
+    pub kind: String,
+    pub space: Space,
+    /// Что не так с хранилищем.
+    pub problem: Option<String>,
+}
+
+/// Место на диске, байт.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Space {
+    #[default]
+    Unknown,
+    /// Хранилище ещё не ответило.
+    Wait,
+    /// S3 и подобные: общего размера не бывает.
+    NoLimit,
+    Used(u64),
+    Known { used: u64, free: u64, total: u64 },
+}
+
+/// Место по данным системы.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)] // на разных системах поля разного размера
+pub fn measure(p: &Path) -> Option<Space> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+    // SAFETY: путь завершён нулём, структуру заполняет система
+    let s = unsafe {
+        let mut s: libc::statvfs = std::mem::zeroed();
+        (libc::statvfs(c.as_ptr(), &mut s) == 0).then_some(s)?
+    };
+    let (unit, all) = (s.f_frsize as u64, s.f_blocks as u64);
+    // место, оставленное системой только для root, занятым не считается: так же делает df
+    let n = |x: u64| x.saturating_mul(unit);
+    (all > 0).then(|| Space::Known { used: n(all.saturating_sub(s.f_bfree as u64)), free: n(s.f_bavail as u64), total: n(all) })
+}
+#[cfg(not(unix))]
+pub fn measure(_: &Path) -> Option<Space> {
+    None
+}
+
+/// Что записал udev о диске под этим каталогом, например `ID_FS_TYPE`.
+#[cfg(target_os = "linux")]
+fn udev(mount: &Path, key: &str) -> Option<String> {
+    let d = std::os::unix::fs::MetadataExt::dev(&mount.metadata().ok()?);
+    let s = std::fs::read_to_string(format!("/run/udev/data/b{}:{}", libc::major(d), libc::minor(d))).ok()?;
+    s.lines().find_map(|l| l.strip_prefix("E:")?.strip_prefix(key)?.strip_prefix('=').map(String::from))
+}
+
+/// macOS называет все FAT одинаково, а вид хранит отдельно.
+#[cfg(target_os = "macos")]
+fn fat32(mount: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(mount.as_os_str().as_bytes()) else { return false };
+    // SAFETY: путь завершён нулём, структуру заполняет система
+    unsafe {
+        let mut s: libc::statfs = std::mem::zeroed();
+        libc::statfs(c.as_ptr(), &mut s) == 0 && s.f_fssubtype == 2
+    }
+}
+
+/// Привычное имя файловой системы.
+fn fs_name(raw: &str, mount: &Path) -> String {
+    let l = raw.to_lowercase();
+    let has = |s: &str| l.contains(s);
+    #[cfg(target_os = "linux")]
+    if l == "fuseblk" {
+        // драйвер в пространстве пользователя, обычно ntfs-3g
+        return udev(mount, "ID_FS_TYPE").map_or_else(|| "FUSE".into(), |t| fs_name(&t, mount));
+    }
+    if has("exfat") {
+        "exFAT".into()
+    } else if has("ntfs") {
+        "NTFS".into()
+    } else if l == "vfat" || has("msdos") {
+        #[cfg(target_os = "linux")]
+        if let Some(v) = udev(mount, "ID_FS_VERSION").filter(|v| v.starts_with("FAT")) {
+            return v;
+        }
+        #[cfg(target_os = "macos")]
+        if fat32(mount) {
+            return "FAT32".into();
+        }
+        let _ = mount;
+        "FAT".into()
+    } else if has("smb") || l == "cifs" {
+        "SMB".into()
+    } else if l.starts_with("nfs") {
+        "NFS".into()
+    } else if l == "apfs" {
+        "APFS".into()
+    } else if l == "hfs" {
+        "HFS+".into()
+    } else {
+        raw.strip_prefix("fuse.").unwrap_or(raw).into()
+    }
 }
 
 fn place(name: &str, path: PathBuf) -> Place {
-    Place { name: name.into(), path, space: None }
+    Place { name: name.into(), path, kind: String::new(), space: Space::Unknown, problem: None }
 }
 
 pub fn home() -> PathBuf {
@@ -48,6 +142,12 @@ pub fn standard() -> Vec<Place> {
     out
 }
 
+fn space(mount: &Path, free: u64, total: u64) -> Space {
+    // на маке система сама знает, сколько места может освободить
+    let own = if cfg!(target_os = "macos") { None } else { measure(mount) };
+    own.unwrap_or(Space::Known { used: total.saturating_sub(free), free, total })
+}
+
 pub fn disks() -> Vec<Place> {
     let Ok(list) = sysinfo::Disks::new_with_refreshed_list() else { return vec![] };
     let mut out: Vec<Place> = Vec::new();
@@ -73,7 +173,9 @@ pub fn disks() -> Vec<Place> {
         out.push(Place {
             name: name.trim().into(),
             path: mp.to_path_buf(),
-            space: Some((d.available_space(), d.total_space())),
+            kind: fs_name(&d.file_system().to_string_lossy(), mp),
+            space: space(mp, d.available_space(), d.total_space()),
+            problem: None,
         });
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
@@ -107,5 +209,26 @@ impl Pins {
             return j;
         }
         i
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_file_systems() {
+        let n = |s: &str| fs_name(s, Path::new("/нет такого"));
+        for (raw, want) in [("ext4", "ext4"), ("ntfs3", "NTFS"), ("NTFS", "NTFS"), ("exfat", "exFAT"), ("msdos", "FAT"), ("FAT32", "FAT32"), ("apfs", "APFS"), ("smbfs", "SMB"), ("nfs4", "NFS"), ("fuse.sshfs", "sshfs"), ("btrfs", "btrfs")] {
+            assert_eq!(n(raw), want);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn measures_the_root_disk() {
+        let Some(Space::Known { used, free, total }) = measure(Path::new("/")) else { panic!() };
+        assert!(used > 0 && used + free <= total);
+        assert!(measure(Path::new("/нет такого")).is_none());
     }
 }

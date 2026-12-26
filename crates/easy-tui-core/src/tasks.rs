@@ -231,6 +231,9 @@ fn run(job: Job, task: &Task, o: &Options) -> Result<Vec<PathBuf>> {
         o.seven_zip.as_deref().context(tr!("7-Zip не найден: установите 7zz, 7z или 7za (см. easy-tui --check)", "7-Zip not found: install 7zz, 7z or 7za (see easy-tui --check)"))
     };
     match job {
+        Job::Paste { items, dest, .. } if crate::storage::refuses_files(&dest).is_some() && !items.iter().all(|p| p.is_dir() || arcfs::stat(p).is_some_and(|s| s.is_dir)) => {
+            Err(anyhow::anyhow!(crate::storage::refuses_files(&dest).unwrap_or_default()))
+        }
         Job::Paste { items, dest, policy, .. } if items.iter().any(|p| arcfs::is_inside(p)) => arcfs::copy_out(&items, &dest, policy, &ctx),
         Job::Paste { items, dest, cut, policy } => fsops::paste(&items, &dest, cut, policy, &ctx),
         Job::Trash(v) => fsops::trash(&v, &ctx).map(|_| vec![]),

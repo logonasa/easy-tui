@@ -3,7 +3,7 @@
 //! NFS — системной командой mount.
 use crate::{tr, trf};
 use crate::lang::label;
-use crate::places::Place;
+use crate::places::{Place, Space};
 use crate::proc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -429,8 +429,31 @@ pub struct NfsCommand {
 struct Mount {
     dir: PathBuf,
     fs: String,
+    /// Тип хранилища в rclone.
+    kind: String,
     uploads: u64,
     failed: u64,
+    /// Файлы, которые не выгружаются с нескольких попыток.
+    stuck: Vec<String>,
+}
+
+/// С какой попытки считать, что файл застрял, а не просто моргнула сеть: это примерно через минуту.
+const STUCK_AFTER: u64 = 5;
+
+/// Каталоги подключённых хранилищ, в корне которых бывают только бакеты.
+static BUCKETS_ONLY: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Почему сюда нельзя положить файл. Без этого он навсегда остался бы в очереди выгрузки.
+pub fn refuses_files(dir: &Path) -> Option<&'static str> {
+    BUCKETS_ONLY.lock().unwrap().iter().any(|p| p == dir).then(|| {
+        tr!("в корне S3 лежат только бакеты: зайдите в бакет и вставьте туда", "the top level of S3 holds only buckets: open a bucket and paste there")
+    })
+}
+
+/// Застрявшие файлы из ответа `vfs/queue`.
+fn stuck(j: &Value) -> Vec<String> {
+    let list = j["queue"].as_array().into_iter().flatten();
+    list.filter(|x| x["tries"].as_u64() >= Some(STUCK_AFTER)).filter_map(|x| x["name"].as_str().map(String::from)).collect()
 }
 
 pub struct Storage {
@@ -441,6 +464,60 @@ pub struct Storage {
     /// Отдельный процесс на время создания: вход через браузер можно прервать, не задев подключённое.
     maker: Mutex<Option<Daemon>>,
     mounts: Mutex<BTreeMap<String, Mount>>,
+    /// Вид и место подключённых хранилищ; спрашивать их можно долго.
+    sizes: Mutex<BTreeMap<PathBuf, Size>>,
+    measuring: Mutex<()>,
+}
+
+#[derive(Clone)]
+struct Size {
+    kind: String,
+    space: Space,
+    at: Instant,
+}
+
+/// Как часто спрашивать хранилище о свободном месте.
+const SIZE_EVERY: Duration = Duration::from_secs(60);
+
+/// Короткое имя вида хранилища для боковой панели.
+fn short(kind: &str) -> &str {
+    match kind {
+        "smb" => "SMB",
+        "s3" => "S3",
+        "sftp" => "SFTP",
+        "ftp" => "FTP",
+        "webdav" => "WebDAV",
+        "drive" => "Drive",
+        "onedrive" => "OneDrive",
+        "dropbox" => "Dropbox",
+        "google cloud storage" => "GCS",
+        "azureblob" => "Azure",
+        "b2" => "B2",
+        "yandex" => "Yandex",
+        "mailru" => "Mail.ru",
+        "mega" => "MEGA",
+        "nfs" => "NFS",
+        k => k,
+    }
+}
+
+/// Объектные хранилища растут без предела.
+fn no_limit(kind: &str) -> bool {
+    matches!(kind, "s3" | "google cloud storage" | "azureblob" | "b2" | "swift" | "oracleobjectstorage" | "qingstor" | "storj")
+}
+
+/// Ответ `operations/about`: любого из чисел может не быть.
+fn about(j: &Value) -> Space {
+    let n = |k: &str| j[k].as_u64();
+    match (n("used"), n("free"), n("total")) {
+        (used, free, Some(total)) if total > 0 && (used.is_some() || free.is_some()) => {
+            let used = used.unwrap_or_else(|| total.saturating_sub(free.unwrap_or(0)));
+            Space::Known { used, free: free.unwrap_or_else(|| total.saturating_sub(used)), total }
+        }
+        (Some(used), Some(free), _) => Space::Known { used, free, total: used.saturating_add(free) },
+        (Some(used), ..) => Space::Used(used),
+        _ => Space::Unknown,
+    }
 }
 
 /// Где появляются хранилища. Каталог внутри домашнего: в Ubuntu AppArmor разрешает FUSE только там.
@@ -469,6 +546,10 @@ fn mounted_at(p: &Path) -> bool {
     p.symlink_metadata().is_ok()
 }
 
+fn mounted_dirs() -> Vec<PathBuf> {
+    root().read_dir().into_iter().flatten().flatten().map(|e| e.path()).filter(|p| mounted_at(p)).collect()
+}
+
 pub fn is_mounted(p: &Path) -> bool {
     mounted_at(p)
 }
@@ -479,7 +560,7 @@ fn args(v: &[&str]) -> Vec<String> {
 
 impl Storage {
     pub fn new(config_dir: &Path, bin: &str) -> Storage {
-        Storage { file: config_dir.join("storage.toml"), bin: bin.into(), daemon: Default::default(), maker: Default::default(), mounts: Default::default() }
+        Storage { file: config_dir.join("storage.toml"), bin: bin.into(), daemon: Default::default(), maker: Default::default(), mounts: Default::default(), sizes: Default::default(), measuring: Default::default() }
     }
 
     pub fn rclone(&self) -> Res<PathBuf> {
@@ -710,7 +791,12 @@ impl Storage {
             let _ = std::fs::remove_dir(&dir);
             return Err(e);
         }
-        self.mounts.lock().unwrap().insert(name.into(), Mount { dir: dir.clone(), fs, uploads: 0, failed: 0 });
+        let j = rc.call("config/get", json!({"name": name}), Duration::from_secs(10)).unwrap_or_default();
+        let kind = j["type"].as_str().unwrap_or("").to_string();
+        if no_limit(&kind) && fs.ends_with(':') {
+            BUCKETS_ONLY.lock().unwrap().push(dir.clone());
+        }
+        self.mounts.lock().unwrap().insert(name.into(), Mount { dir: dir.clone(), fs, kind, uploads: 0, failed: 0, stuck: vec![] });
         Ok(dir)
     }
 
@@ -776,6 +862,7 @@ impl Storage {
             return Err(tr!("каталог занят: закройте в нём файлы и терминалы", "the folder is in use: close its files and terminals").into());
         }
         let _ = std::fs::remove_dir(&m.dir);
+        BUCKETS_ONLY.lock().unwrap().retain(|p| *p != m.dir);
         Ok(())
     }
 
@@ -805,9 +892,11 @@ impl Storage {
         for (name, fs) in list {
             let Ok(j) = rc.call("vfs/stats", json!({"fs": fs}), Duration::from_secs(5)) else { continue };
             let n = |k: &str| j["diskCache"][k].as_u64().unwrap_or(0);
+            let queue = if n("uploadsQueued") > 0 { rc.call("vfs/queue", json!({"fs": fs}), Duration::from_secs(5)).unwrap_or_default() } else { Value::Null };
             if let Some(m) = self.mounts.lock().unwrap().get_mut(&name) {
                 m.uploads = n("uploadsInProgress") + n("uploadsQueued");
                 m.failed = n("erroredFiles");
+                m.stuck = stuck(&queue);
             }
         }
     }
@@ -821,24 +910,72 @@ impl Storage {
         !self.mounts.lock().unwrap().is_empty()
     }
 
+    /// Узнаёт вид и место там, где пора. Может ждать сеть. `true` — появились новые данные.
+    pub fn measure(&self) -> bool {
+        let Ok(_one) = self.measuring.try_lock() else { return false };
+        let dirs = mounted_dirs();
+        self.sizes.lock().unwrap().retain(|p, _| dirs.contains(p));
+        let mut fresh = false;
+        for dir in dirs {
+            let old = self.sizes.lock().unwrap().get(&dir).cloned();
+            if old.as_ref().is_some_and(|s| s.at.elapsed() < SIZE_EVERY) {
+                continue;
+            }
+            let (kind, space) = self.ask(&dir, old.as_ref());
+            fresh |= old.is_none_or(|o| o.kind != kind || o.space != space);
+            self.sizes.lock().unwrap().insert(dir, Size { kind, space, at: Instant::now() });
+        }
+        fresh
+    }
+
+    fn ask(&self, dir: &Path, old: Option<&Size>) -> (String, Space) {
+        let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let own = self.mounts.lock().unwrap().get(&name).cloned();
+        let rc = self.daemon.lock().unwrap().as_ref().map(|d| d.rc());
+        let (Some(m), Some(rc)) = (own, rc) else {
+            let nfs = self.saved().is_ok_and(|s| s.nfs.contains_key(&name));
+            // подключено другим окном: неизвестный размер rclone изображает петабайтом
+            let real = |s: &Space| !matches!(s, Space::Known { total, .. } if !nfs && *total >= 1 << 50);
+            return (if nfs { "NFS".into() } else { String::new() }, crate::places::measure(dir).filter(real).unwrap_or_default());
+        };
+        let space = if no_limit(&m.kind) {
+            Space::NoLimit
+        } else {
+            // сеть моргнула — прежние числа лучше, чем никаких
+            let was = old.map_or(Space::Unknown, |o| o.space);
+            rc.call("operations/about", json!({"fs": m.fs}), Duration::from_secs(20)).map_or(was, |j| about(&j))
+        };
+        (m.kind, space)
+    }
+
     /// Для боковой панели: подключённые хранилища, в том числе NFS и другого окна.
     pub fn places(&self) -> Vec<Place> {
-        let mut v: Vec<Place> = root()
-            .read_dir()
+        let sizes = self.sizes.lock().unwrap().clone();
+        let mut v: Vec<Place> = mounted_dirs()
             .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| mounted_at(p))
-            .map(|p| Place { name: p.file_name().unwrap_or_default().to_string_lossy().into_owned(), path: p, space: None })
+            .map(|p| {
+                let (kind, space) = sizes.get(&p).map_or((String::new(), Space::Wait), |s| (short(&s.kind).into(), s.space));
+                Place { name: p.file_name().unwrap_or_default().to_string_lossy().into_owned(), path: p, kind, space, problem: None }
+            })
             .collect();
         for p in &mut v {
             if let Some(m) = self.mounts.lock().unwrap().get(&p.name) {
-                if m.uploads > 0 {
-                    p.name = format!("{} ↑{}", p.name, m.uploads);
+                if let Some(f) = m.stuck.first() {
+                    let more = if m.stuck.len() > 1 { trf!(" и ещё {}", " and {} more", m.stuck.len() - 1) } else { String::new() };
+                    let why = if !f.contains('/') && refuses_files(&m.dir).is_some() {
+                        tr!("в корне S3 файлы не хранятся: перенесите его в бакет или удалите", "S3 cannot keep files at the top level: move it to a bucket or delete it")
+                    } else {
+                        tr!("проверьте имя файла, права и место в хранилище", "check the file name, your permissions and free space")
+                    };
+                    p.problem = Some(trf!("{}: не выгружается «{f}»{more}; {why}", "{}: cannot upload “{f}”{more}; {why}", p.name));
                 }
-                if m.failed > 0 {
-                    p.name = format!("{} !{}", p.name, m.failed);
+                let going = m.uploads.saturating_sub(m.stuck.len() as u64);
+                let bad = m.failed.max(m.stuck.len() as u64);
+                if going > 0 {
+                    p.name = format!("{} ↑{going}", p.name);
+                }
+                if bad > 0 {
+                    p.name = format!("{} !{bad}", p.name);
                 }
             }
         }
@@ -915,6 +1052,33 @@ mod tests {
 
     fn map(v: &[(&str, &str)]) -> BTreeMap<String, String> {
         v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    }
+
+    #[test]
+    fn finds_stuck_uploads() {
+        let j = json!({"queue": [
+            {"name": ".DS_Store", "tries": 9, "uploading": false},
+            {"name": "b/new.bin", "tries": 0, "uploading": true},
+            {"name": "b/slow net", "tries": 2, "uploading": false},
+        ]});
+        assert_eq!(stuck(&j), [".DS_Store"]);
+        assert!(stuck(&Value::Null).is_empty() && refuses_files(Path::new("/x")).is_none());
+    }
+
+    #[test]
+    fn understands_about() {
+        let known = |used, free, total| Space::Known { used, free, total };
+        for (j, want) in [
+            (json!({"total": 100, "used": 30, "free": 70}), known(30, 70, 100)),
+            (json!({"total": 100, "free": 60}), known(40, 60, 100)),
+            (json!({"total": 100, "used": 30, "trashed": 5}), known(30, 70, 100)),
+            (json!({"used": 30, "free": 10}), known(30, 10, 40)),
+            (json!({"used": 30}), Space::Used(30)),
+            (json!({"total": 100}), Space::Unknown),
+            (json!({}), Space::Unknown),
+        ] {
+            assert_eq!(about(&j), want, "{j}");
+        }
     }
 
     #[test]

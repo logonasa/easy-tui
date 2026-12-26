@@ -246,6 +246,7 @@ actions! {
     "Служебные" {
         Pin "pin" ["m"] "Закрепить или открепить каталог";
         ToggleHidden "toggle_hidden" ["."] "Скрытые файлы";
+        Eject "eject" ["f2"] "Безопасно извлечь флешку или диск";
         Refresh "refresh" ["f5"] "Перечитать каталог";
         EditKeys "edit_keys" ["g k"] "Настроить клавиши и свои команды";
         Help "help" ["f1"] "Все команды и клавиши";
@@ -308,6 +309,7 @@ fn aliases(a: Action) -> &'static str {
         FollowLink => "ссылка link",
         Pin => "закладка избранное bookmark favorite",
         ToggleHidden => "точка невидимые dotfiles invisible",
+        Eject => "вынуть отключить размонтировать usb накопитель носитель unmount remove safely",
         Refresh => "обновить reload update",
         EditKeys => "бинды сочетания горячие настройки bind hotkeys shortcuts settings custom",
         Help => "справка помощь горячие help hotkeys",
@@ -734,6 +736,7 @@ mod tests {
             ("i d", Action::Duplicates),
             ("D", Action::Delete),
             ("undo", Action::Undo),
+            ("размонтировать", Action::Eject),
             ("вернуть", Action::Undo),
             ("бинды", Action::EditKeys),
             ("sort size", Action::SortSize),

@@ -1,11 +1,12 @@
 //! Частые папки (`g f`) и панели, с которых программа начнёт в следующий раз.
-use crate::app::{App, Focus, Modal, Msg};
+use crate::app::{App, Focus, Modal, Msg, Yes};
 use crate::edit::Edit;
 use crossterm::event::{MouseButton, MouseEventKind};
+use easy_tui_core::eject::{self, Drive};
 use easy_tui_core::folders::{self, Folder};
 use easy_tui_core::keymap::{Code, Key};
 use easy_tui_core::session::{self, Session, Tab};
-use easy_tui_core::{arcfs, storage, undo};
+use easy_tui_core::{arcfs, storage, tr, trf, undo};
 use ratatui::layout::{Position, Rect};
 use std::path::PathBuf;
 
@@ -158,6 +159,86 @@ impl App {
                     folders::visit(&f, &p);
                 }
             });
+        }
+    }
+
+    // ---- извлечение дисков ----
+
+    /// Диск, выбранный в боковой панели, или тот, где открыта текущая папка.
+    pub fn open_eject(&mut self) {
+        let here = self.real_cwd();
+        let picked = if self.focus == Focus::Sidebar {
+            self.side_items().get(self.side).map(|(_, p)| p.path.clone()).filter(|p| self.disks.iter().any(|d| d.path == *p))
+        } else {
+            self.disks.iter().filter(|d| here.starts_with(&d.path)).max_by_key(|d| d.path.components().count()).map(|d| d.path.clone())
+        };
+        let Some(p) = picked else {
+            return self.err(tr!("выберите диск в боковой панели (S)", "select a drive in the sidebar (S)"));
+        };
+        if storage::is_remote(&p) {
+            return self.err(tr!("это хранилище: отключить его можно в окне g s клавишей x", "this is a storage connection: press x in the g s window to disconnect it"));
+        }
+        if self.tasks.active() > 0 {
+            return self.err(tr!("сначала дождитесь операций с файлами в окне Processes", "wait for the operations in the Processes window first"));
+        }
+        let name = self.disk_name(&p);
+        self.bg(move |tx| {
+            let _ = tx.send(Msg::EjectAsk(eject::find(&p).map(|d| (name, d))));
+        });
+    }
+
+    fn disk_name(&self, p: &std::path::Path) -> String {
+        self.disks.iter().find(|d| d.path == p).map_or_else(|| p.display().to_string(), |d| d.name.clone())
+    }
+
+    pub fn ask_eject(&mut self, r: Result<(String, Drive), String>) {
+        let (name, d) = match r {
+            Ok(x) if self.modal.is_none() => x,
+            Ok(_) => return,
+            Err(e) => return self.err(e),
+        };
+        let mut lines = vec![];
+        if !d.model.is_empty() {
+            lines.push(trf!("Устройство: {}", "Device: {}", d.model));
+        }
+        // разделы одной флешки выглядят как разные диски
+        let rest: Vec<String> = d.mounts.iter().map(|m| self.disk_name(m)).filter(|n| *n != name).collect();
+        if !rest.is_empty() {
+            lines.push(trf!("На нём же, отключится вместе: {}", "On the same device, ejected too: {}", rest.join(", ")));
+        }
+        let title = trf!("Точно хотите извлечь «{name}»?", "Eject “{name}”?");
+        self.modal = Some(Modal::Confirm { title, lines, yes: Yes::Eject(name, d) });
+    }
+
+    pub fn do_eject(&mut self, name: String, d: Drive) {
+        if self.tasks.active() > 0 {
+            return self.err(tr!("сначала дождитесь операций с файлами в окне Processes", "wait for the operations in the Processes window first"));
+        }
+        let on = |p: &std::path::Path| d.mounts.iter().any(|m| p.starts_with(m));
+        // всё своё с диска убираем, иначе он занят нами же
+        let home = easy_tui_core::places::home();
+        for i in 0..self.panels.len() {
+            if on(&self.panels[i].path) {
+                self.load(i, home.clone(), None);
+            }
+        }
+        if std::env::current_dir().is_ok_and(|c| on(&c)) {
+            let _ = std::env::set_current_dir(&home);
+        }
+        self.drop_preview();
+        self.say(trf!("извлекаю «{name}»…", "ejecting “{name}”…"));
+        self.bg(move |tx| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let r = eject::eject(&d);
+            let _ = tx.send(Msg::Ejected(name, r));
+        });
+    }
+
+    pub fn on_ejected(&mut self, name: String, r: Result<(), String>) {
+        self.want_disks = true;
+        match r {
+            Ok(()) => self.say(trf!("«{name}» отключён, можно вынимать", "“{name}” is safe to remove")),
+            Err(e) => self.err(format!("{name}: {e}")),
         }
     }
 

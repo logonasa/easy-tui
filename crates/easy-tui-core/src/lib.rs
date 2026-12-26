@@ -3,6 +3,7 @@ pub mod archive;
 pub mod arcfs;
 pub mod config;
 pub mod dupes;
+pub mod eject;
 pub mod entry;
 pub mod folders;
 pub mod fsops;

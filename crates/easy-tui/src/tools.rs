@@ -317,6 +317,9 @@ impl App {
     fn start_sync(&mut self, from: u64, to: u64) {
         let path = |id| self.panels.iter().find(|p| p.id == id).map(|p| p.path.clone());
         let (Some(src), Some(dst)) = (path(from), path(to)) else { return };
+        if [&src, &dst].iter().any(|p| easy_tui_core::arcfs::holds(p)) {
+            return self.err(tr!("синхронизация не работает с открытым архивом", "sync does not work with an open archive"));
+        }
         let files = Arc::new(AtomicU64::new(0));
         let what = What::Sync { dst: dst.clone(), panels: (from, to), rows: vec![], report: Report::default(), files: files.clone() };
         let (gen, cancel) = self.open_tool(src.clone(), true, what);

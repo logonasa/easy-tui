@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering::Relaxed;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 pub const FORMATS: &[&str] = &["7z", "zip", "tar.gz", "tar.xz", "tar.bz2", "tar"];
 
@@ -24,7 +24,7 @@ pub fn find_7z(configured: &str) -> Option<PathBuf> {
 }
 
 /// Архив, внутри которого сжатый tar: распаковывается двумя 7z через трубу.
-fn is_packed_tar(name: &str) -> bool {
+pub(crate) fn is_packed_tar(name: &str) -> bool {
     let n = name.to_lowercase();
     [".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tbz", ".tar.xz", ".txz", ".tar.zst", ".tzst", ".tar.lzma"]
         .iter()
@@ -74,7 +74,7 @@ pub struct Extract {
     pub password: Option<String>,
 }
 
-fn feed_password(child: &mut Child, pw: Option<&str>) {
+pub(crate) fn feed_password(child: &mut Child, pw: Option<&str>) {
     if let Some(mut i) = child.stdin.take() {
         if let Some(p) = pw {
             // при создании 7z спрашивает пароль дважды; лишняя строка не мешает
@@ -114,7 +114,7 @@ fn pump(mut r: impl Read, ctx: &Ctx) -> String {
 }
 
 /// Ждёт все процессы конвейера, показывая прогресс первого.
-fn wait(mut kids: Vec<Child>, ctx: &Ctx) -> Result<()> {
+pub(crate) fn wait(mut kids: Vec<Child>, ctx: &Ctx) -> Result<()> {
     ctx.progress.total.store(100, Relaxed);
     let result = std::thread::scope(|s| {
         let mut readers = Vec::new();
@@ -167,14 +167,14 @@ fn temp_owner(name: &str) -> Option<u32> {
 }
 
 #[cfg(unix)]
-fn alive(pid: u32) -> bool {
+pub(crate) fn alive(pid: u32) -> bool {
     let Ok(pid) = i32::try_from(pid) else { return false };
     // SAFETY: сигнал 0 ничего не посылает, только проверяет, есть ли процесс
     pid > 0 && (unsafe { libc::kill(pid, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
 }
 /// Windows сама не даст удалить архив, который ещё пишет 7z.
 #[cfg(not(unix))]
-fn alive(pid: u32) -> bool {
+pub(crate) fn alive(pid: u32) -> bool {
     pid == std::process::id()
 }
 
@@ -353,11 +353,21 @@ pub fn extract(bin: &Path, x: &Extract, ctx: &Ctx) -> Result<PathBuf> {
     r.map(|_| dest)
 }
 
+#[derive(Debug, Clone, Default)]
 pub struct Item {
     pub path: String,
     pub is_dir: bool,
     pub size: u64,
     pub packed: Option<u64>,
+    pub mtime: Option<SystemTime>,
+    pub encrypted: bool,
+}
+
+/// Время из списка 7z, местное: `2026-12-26 00:07:42.93`.
+fn local_time(s: &str) -> Option<SystemTime> {
+    use chrono::TimeZone;
+    let t = chrono::NaiveDateTime::parse_from_str(s.get(..19)?, "%Y-%m-%d %H:%M:%S").ok()?;
+    chrono::Local.from_local_datetime(&t).earliest().map(SystemTime::from)
 }
 
 /// Разбор `7z l -slt -ba`.
@@ -365,14 +375,17 @@ pub fn parse_listing(s: &str) -> Vec<Item> {
     let mut v: Vec<Item> = Vec::new();
     for l in s.lines() {
         let Some((k, val)) = l.split_once(" =") else { continue };
-        let val = val.trim_start();
+        // имя может само начинаться с пробела
+        let val = val.strip_prefix(' ').unwrap_or(val);
         if k == "Path" {
-            v.push(Item { path: val.into(), is_dir: false, size: 0, packed: None });
+            v.push(Item { path: val.into(), ..Item::default() });
         } else if let Some(i) = v.last_mut() {
             match k {
                 "Size" => i.size = val.parse().unwrap_or(0),
                 "Packed Size" => i.packed = val.parse().ok(),
                 "Folder" => i.is_dir = val == "+",
+                "Modified" => i.mtime = local_time(val),
+                "Encrypted" => i.encrypted = val == "+",
                 "Attributes" if val.starts_with('D') => i.is_dir = true,
                 _ => {}
             }
@@ -419,8 +432,9 @@ mod tests {
 
     #[test]
     fn listing() {
-        let v = parse_listing("Path = d\nFolder = +\nSize = 0\n\nPath = d/a = b\nFolder = -\nSize = 12\nPacked Size = 7\n");
-        assert!(v[0].is_dir);
+        let v = parse_listing("Path = d\nFolder = +\nSize = 0\n\nPath = d/a = b\nFolder = -\nSize = 12\nPacked Size = 7\nModified = 2026-12-26 00:07:42.93\nEncrypted = +\nPath =  x\n");
+        assert!(v[0].is_dir && v[1].encrypted && v[1].mtime.is_some() && v[0].mtime.is_none());
+        assert_eq!(v[2].path, " x");
         assert_eq!((v[1].path.as_str(), v[1].size, v[1].packed), ("d/a = b", 12, Some(7)));
     }
 }

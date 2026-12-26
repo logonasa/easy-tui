@@ -1,11 +1,10 @@
 //! Журнал отмены на диске: действия можно вернуть и после перезапуска.
 //! Окон может быть несколько, поэтому файл меняется под блокировкой, а отменить одно действие дважды нельзя.
+use crate::state::{self, lock};
 use crate::undo::Step;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 const KEEP: usize = 50;
 /// Месяц: дальше файлы на диске уже другие.
@@ -42,7 +41,7 @@ pub struct Journal {
 }
 
 pub fn default_file() -> Option<PathBuf> {
-    dirs::state_dir().or_else(dirs::data_local_dir).map(|d| d.join("easy-tui").join("undo.json"))
+    state::file("undo.json")
 }
 
 fn read(p: &Path) -> Vec<Entry> {
@@ -58,29 +57,7 @@ fn read(p: &Path) -> Vec<Entry> {
 }
 
 fn write(p: &Path, v: &[Entry]) -> std::io::Result<()> {
-    let tmp = p.with_extension("json.new");
-    let mut o = OpenOptions::new();
-    o.write(true).create(true).truncate(true);
-    // имена файлов — личное дело владельца
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    let mut f = o.open(&tmp)?;
-    f.write_all(&serde_json::to_vec(v)?)?;
-    drop(f);
-    fs::rename(tmp, p)
-}
-
-/// Замок снимается сам, когда файл закрывается, в том числе при сбое программы.
-fn lock(p: &Path) -> Option<File> {
-    fs::create_dir_all(p.parent()?).ok()?;
-    let f = OpenOptions::new().write(true).create(true).truncate(false).open(p.with_extension("lock")).ok()?;
-    for _ in 0..25 {
-        if f.try_lock().is_ok() {
-            return Some(f);
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    None
+    state::write(p, &serde_json::to_vec(v)?)
 }
 
 impl Journal {

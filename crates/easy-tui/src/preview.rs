@@ -5,7 +5,7 @@ use crate::theme::Palette;
 use anyhow::{bail, Context, Result};
 use easy_tui_core::config::Config;
 use easy_tui_core::entry::{self, ext_of, human_size, Entry};
-use easy_tui_core::{archive, proc, storage, CancellationToken};
+use easy_tui_core::{arcfs, archive, proc, storage, CancellationToken};
 use image::DynamicImage;
 use ratatui::layout::Size;
 use ratatui::style::{Modifier, Style};
@@ -104,6 +104,18 @@ pub struct Env {
 
 pub fn build(key: &Key, env: &Env, cancel: &CancellationToken) -> Result<Preview> {
     let mut b = Builder { key, env, cancel, lines: vec![], image: None, pages: None };
+    if let Some(s) = arcfs::stat(&key.path).filter(|_| arcfs::is_inside(&key.path)) {
+        if s.is_dir {
+            b.dir()?;
+        } else if s.size > 50 << 20 {
+            b.text(trf!("Размер: {}", "Size: {}", human_size(s.size)));
+            b.note(tr!("Большой файл в архиве: чтобы посмотреть, откройте его (Enter) или скопируйте (Ctrl+C).", "Large file in the archive: open it (Enter) or copy it out (Ctrl+C) to see it."));
+        } else {
+            let path = arcfs::fetch(&key.path, cancel)?;
+            return build(&Key { path, ..key.clone() }, env, cancel);
+        }
+        return Ok(Preview::new(b.lines, key.size.0 as usize, env.cfg.preview_wrap));
+    }
     let e = Entry::read(key.path.clone())?;
     if e.broken {
         b.text(trf!("Битая ссылка → {}", "Broken link → {}", e.link_target.unwrap_or_default().display()));
@@ -325,7 +337,7 @@ pub fn decode(b: &[u8]) -> (String, &'static str) {
     (enc.decode(b).0.into_owned(), enc.name())
 }
 
-fn looks_binary(b: &[u8]) -> bool {
+pub fn looks_binary(b: &[u8]) -> bool {
     let utf16 = b.starts_with(&[0xff, 0xfe]) || b.starts_with(&[0xfe, 0xff]);
     let head = &b[..b.len().min(8192)];
     let ctl = head.iter().filter(|c| **c < 9 || (14..32).contains(*c) && **c != 27).count();
@@ -834,7 +846,8 @@ impl Builder<'_> {
     // ---- архивы и медиа ----
 
     fn archive(&mut self, e: &Entry) -> Result<()> {
-        let items = self.archive_items(&e.name)?;
+        let bin = archive::find_7z(&self.env.cfg.tools.seven_zip);
+        let items = arcfs::list(self.path(), bin.as_deref(), 100_000, self.cancel)?;
         let files = items.iter().filter(|i| !i.is_dir).count();
         let total: u64 = items.iter().map(|i| i.size).sum();
         self.note(trf!("файлов: {files}, {} → {}", "files: {files}, {} → {}", human_size(e.size.unwrap_or(0)), human_size(total)));
@@ -857,86 +870,6 @@ impl Builder<'_> {
             self.note(trf!("… всего объектов: {}", "… items in total: {}", items.len()));
         }
         Ok(())
-    }
-
-    fn archive_items(&mut self, name: &str) -> Result<Vec<archive::Item>> {
-        const CAP: usize = 100_000;
-        let n = name.to_lowercase();
-        let file = || File::open(self.path()).map(BufReader::new);
-        if matches!(ext_of(&n).as_str(), "zip" | "jar" | "apk") {
-            if let Ok(mut z) = zip::ZipArchive::new(file()?) {
-                let mut v = Vec::new();
-                for i in 0..z.len().min(CAP) {
-                    if let Ok(f) = z.by_index_raw(i) {
-                        v.push(archive::Item {
-                            path: f.name().map_or_else(|_| "?".into(), |n| n.into_owned()),
-                            is_dir: f.is_dir(),
-                            size: f.size(),
-                            packed: Some(f.compressed_size()),
-                        });
-                    }
-                }
-                return Ok(v);
-            }
-        }
-        let tar: Option<Box<dyn Read>> = if n.ends_with(".tar") {
-            Some(Box::new(file()?))
-        } else if n.ends_with(".tar.gz") || n.ends_with(".tgz") {
-            Some(Box::new(flate2::read::MultiGzDecoder::new(file()?)))
-        } else {
-            None
-        };
-        if let Some(r) = tar {
-            // большой архив показываем частично, а не читаем минутами
-            let mut a = tar::Archive::new(r.take(2 << 30));
-            let mut v = Vec::new();
-            for f in a.entries()?.take(CAP) {
-                if self.cancel.is_cancelled() {
-                    bail!("cancelled");
-                }
-                let Ok(f) = f else { break };
-                v.push(archive::Item {
-                    path: String::from_utf8_lossy(&f.path_bytes()).into(),
-                    is_dir: f.header().entry_type().is_dir(),
-                    size: f.size(),
-                    packed: None,
-                });
-            }
-            return Ok(v);
-        }
-        let bin = archive::find_7z(&self.env.cfg.tools.seven_zip).context(tr!("для этого архива нужен 7-Zip (7zz, 7z или 7za)", "this archive needs 7-Zip (7zz, 7z or 7za)"))?;
-        let packed_tar = [".tar.", ".tbz", ".txz", ".tzst"].iter().any(|s| n.contains(s));
-        if packed_tar {
-            // список лежит внутри сжатого tar: 7z распаковывает его в трубу, tar читает заголовки
-            let mut child = Command::new(bin)
-                .args(["x", "-so", "-bsp0", "--"])
-                .arg(self.path())
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .spawn()?;
-            let mut a = tar::Archive::new(child.stdout.take().context(tr!("нет вывода", "no output"))?);
-            let mut v = Vec::new();
-            for f in a.entries()?.take(CAP) {
-                let Ok(f) = f else { break };
-                if self.cancel.is_cancelled() {
-                    break;
-                }
-                v.push(archive::Item {
-                    path: String::from_utf8_lossy(&f.path_bytes()).into(),
-                    is_dir: f.header().entry_type().is_dir(),
-                    size: f.size(),
-                    packed: None,
-                });
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(v);
-        }
-        let mut c = Command::new(bin);
-        c.args(["l", "-slt", "-ba", "-sccUTF-8", "--"]).arg(self.path());
-        let o = self.tool(&mut c, 32 << 20).context(tr!("7z не смог прочитать архив: он повреждён или имена зашифрованы", "7z could not read the archive: it is damaged or its file names are encrypted"))?;
-        Ok(archive::parse_listing(&String::from_utf8_lossy(&o)))
     }
 
     fn media(&mut self) -> Result<()> {

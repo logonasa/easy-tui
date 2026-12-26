@@ -1,6 +1,7 @@
-//! Клавиши, аккорды и `keymap.toml`.
-use crate::trf;
+//! Клавиши, аккорды, свои команды и `keymap.toml`.
+use crate::config::RunMode;
 use crate::lang;
+use crate::{tr, trf};
 use anyhow::{bail, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -34,7 +35,7 @@ pub struct Key {
 }
 
 /// Буква на той же физической клавише в раскладке ЙЦУКЕН.
-fn from_cyrillic(c: char) -> Option<char> {
+pub(crate) fn from_cyrillic(c: char) -> Option<char> {
     const RU: &str = "йцукенгшщзхъфывапролджэячсмитьбюё";
     const EN: &str = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`";
     let low = c.to_lowercase().next()?;
@@ -231,10 +232,12 @@ actions! {
         SyncPanels "sync_panels" ["i s"] "Скопировать новое в другую панель";
         Duplicates "duplicates" ["i d"] "Найти одинаковые файлы";
         Permissions "permissions" ["i p"] "Права и владелец";
+        Diff "diff" ["i f"] "Сравнить два файла или файл с git";
     }
     "Переходы" {
         GoHome "go_home" ["g h"] "Домашний каталог";
         GoDownloads "go_downloads" ["g d"] "Каталог загрузок";
+        GoFrequent "go_frequent" ["g f"] "Частые папки";
         GoStorage "go_storage" ["g s"] "Хранилища: S3, SMB, NFS, SFTP, облака";
         GoConfig "go_config" ["g c"] "Каталог конфигурации";
         GoTo "go_to" ["g space"] "Перейти по пути";
@@ -244,7 +247,8 @@ actions! {
         Pin "pin" ["m"] "Закрепить или открепить каталог";
         ToggleHidden "toggle_hidden" ["."] "Скрытые файлы";
         Refresh "refresh" ["f5"] "Перечитать каталог";
-        Help "help" ["f1"] "Эта справка";
+        EditKeys "edit_keys" ["g k"] "Настроить клавиши и свои команды";
+        Help "help" ["f1"] "Все команды и клавиши";
         Quit "quit" ["q"] "Выйти";
     }
 }
@@ -253,19 +257,153 @@ pub fn info(a: Action) -> &'static Info {
     ACTIONS.iter().find(|i| i.action == a).expect("every action is described")
 }
 
+/// Другие слова, по которым команду ищут в `F1`.
+fn aliases(a: Action) -> &'static str {
+    use Action::*;
+    match a {
+        Open => "запустить войти enter run",
+        Top | Bottom => "первый последний first last",
+        NewPanel => "вкладка окно разделить tab split window",
+        ClosePanel => "вкладка окно tab window",
+        FocusSidebar => "диски закладки избранное disks bookmarks favorites",
+        FocusClipboard => "буфер обмена",
+        FocusProcesses => "операции задачи прогресс очередь tasks jobs queue progress",
+        ToggleRunner => "консоль оболочка командная строка shell console bash powershell",
+        ZoomPreview => "просмотр увеличить развернуть view maximize",
+        PreviewWider | PreviewNarrower => "просмотр размер ширина resize width",
+        PreviewUp | PreviewDown => "просмотр страница page",
+        Cut => "переместить перенести move",
+        Copy => "duplicate",
+        PasteOver => "перезаписать overwrite",
+        PasteNew => "duplicate",
+        Create => "новый папка добавить каталог mkdir touch add",
+        Rename => "имя массово mv bulk name",
+        Trash | Delete => "стереть убрать rm remove erase",
+        Undo => "вернуть восстановить откатить назад ctrl+z restore revert",
+        CopyPath => "адрес расположение location clipboard",
+        SelectAll => "отметить mark",
+        Toggle => "выделить пометить select mark",
+        Fzf => "искать найти файл имя search name",
+        Filter => "отобрать grep",
+        Search => "искать найти find",
+        ContentSearch => "искать grep содержимое слово content text",
+        SortMtime => "дата новые порядок date newest order",
+        SortCtime => "дата порядок date order",
+        SortSize => "большие порядок biggest order",
+        SortName => "алфавит порядок alphabet order",
+        Compress => "архивировать упаковать заархивировать zip 7z tar pack archive",
+        Extract => "разархивировать извлечь zip 7z tar rar unzip unpack archive",
+        DiskUsage => "размер папок большие свободно du ncdu size space",
+        Checksums => "хеш хэш контроль целостность hash verify",
+        SyncPanels => "синхронизация синхронизировать резервная копия бэкап rsync backup sync",
+        Duplicates => "дубликаты дубли копии повторы copies",
+        Permissions => "доступ разрешения группа chmod chown rights group access",
+        Diff => "разница отличия различия изменения сверить compare changes",
+        GoHome => "домой",
+        GoDownloads => "скачанное",
+        GoFrequent => "недавние история быстрый переход прыжок zoxide recent history jump",
+        GoStorage => "облако сеть сервер подключить диск minio webdav ftp cloud network connect mount",
+        GoConfig => "настройки settings preferences",
+        GoTo => "адрес открыть папку cd address",
+        FollowLink => "ссылка link",
+        Pin => "закладка избранное bookmark favorite",
+        ToggleHidden => "точка невидимые dotfiles invisible",
+        Refresh => "обновить reload update",
+        EditKeys => "бинды сочетания горячие настройки bind hotkeys shortcuts settings custom",
+        Help => "справка помощь горячие help hotkeys",
+        Quit => "закрыть exit close",
+        _ => "",
+    }
+}
+
+/// Своя команда из раздела `[commands]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Command {
+    pub run: String,
+    pub title: String,
+    pub mode: RunMode,
+}
+
+impl Command {
+    /// Под каким именем показывать.
+    pub fn label(&self) -> &str {
+        if self.title.is_empty() { &self.run } else { &self.title }
+    }
+
+    fn parse(v: toml::Value) -> Result<Command, String> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Full {
+            run: String,
+            #[serde(default)]
+            title: String,
+            mode: Option<RunMode>,
+        }
+        let f = match v {
+            toml::Value::String(run) => Full { run, title: String::new(), mode: None },
+            v @ toml::Value::Table(_) => v.try_into::<Full>().map_err(|e| e.message().to_string())?,
+            _ => return Err(tr!("команду нужно взять в кавычки", "the command must be in quotes").into()),
+        };
+        if f.run.trim().is_empty() {
+            return Err(trf!("пустая команда", "empty command"));
+        }
+        Ok(Command { run: f.run, title: f.title, mode: f.mode.unwrap_or(RunMode::Terminal) })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bind {
+    Action(Action),
+    /// Номер в `Keymap::commands`.
+    Command(usize),
+}
+
 pub struct Keymap {
-    map: HashMap<Vec<Key>, Action>,
+    map: HashMap<Vec<Key>, Bind>,
+    pub commands: Vec<Command>,
+    /// Сочетания по умолчанию, уступившие место тем, что задал пользователь.
+    pub yielded: Vec<String>,
 }
 
 pub enum Step {
-    Run(Action),
+    Run(Bind),
     /// Нажат префикс — ждём продолжение.
     Pending,
     Miss,
 }
 
+/// Строка списка команд в `F1`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    pub bind: Bind,
+    pub keys: String,
+    pub title: String,
+    pub category: &'static str,
+}
+
+/// Насколько слово запроса подходит: меньше — лучше.
+fn fits(w: &str, hay: &str, score: u32) -> Option<u32> {
+    let parts = || hay.split(|c: char| !c.is_alphanumeric() && c != '+');
+    if parts().any(|h| h.starts_with(w)) {
+        return Some(score);
+    }
+    if w.chars().count() > 2 && hay.contains(w) {
+        return Some(score + 1);
+    }
+    // «архивы» находят и «архив», но «одинаковые» важнее, чем «один»
+    parts().any(|h| h.chars().count() >= 4 && w.starts_with(h)).then_some(score + 2)
+}
+
 fn show(seq: &[Key]) -> String {
     seq.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(" ")
+}
+
+fn sequence(s: &str) -> Result<Vec<Key>, String> {
+    let v = s.split_whitespace().map(Key::parse).collect::<Result<Vec<Key>, String>>()?;
+    if v.is_empty() {
+        return Err(trf!("пустое сочетание", "empty key combination"));
+    }
+    Ok(v)
 }
 
 impl Default for Keymap {
@@ -282,6 +420,7 @@ impl Keymap {
         #[serde(default, deny_unknown_fields)]
         struct File {
             keys: BTreeMap<String, Vec<String>>,
+            commands: BTreeMap<String, toml::Value>,
         }
         let f: File = toml::from_str(text)?;
         let mut errs = Vec::new();
@@ -290,25 +429,40 @@ impl Keymap {
                 errs.push(trf!("неизвестное действие «{name}»", "unknown action “{name}”"));
             }
         }
-        let mut map: HashMap<Vec<Key>, Action> = HashMap::new();
+        let mut own: Vec<(Vec<Key>, Bind)> = Vec::new();
+        let mut default: Vec<(Vec<Key>, Bind)> = Vec::new();
         for i in ACTIONS {
-            let keys: Vec<String> = match f.keys.get(i.name) {
-                Some(v) => v.clone(),
-                None => i.keys.iter().map(|s| s.to_string()).collect(),
-            };
-            for s in keys {
-                let seq: Result<Vec<Key>, String> = s.split_whitespace().map(Key::parse).collect();
-                match seq {
-                    Err(e) => errs.push(format!("{}: {e}", i.name)),
-                    Ok(q) if q.is_empty() => errs.push(trf!("{}: пустое сочетание", "{}: empty key combination", i.name)),
-                    Ok(q) => {
-                        if let Some(old) = map.insert(q.clone(), i.action) {
-                            if old != i.action {
-                                errs.push(trf!("«{}» назначена и на {}, и на {}", "“{}” is bound to both {} and {}", show(&q), info(old).name, i.name));
-                            }
+            let b = Bind::Action(i.action);
+            match f.keys.get(i.name) {
+                None => default.extend(i.keys.iter().map(|s| (sequence(s).expect("the default keys are valid"), b))),
+                Some(v) => {
+                    for s in v {
+                        match sequence(s) {
+                            Ok(q) => own.push((q, b)),
+                            Err(e) => errs.push(format!("{}: {e}", i.name)),
                         }
                     }
                 }
+            }
+        }
+        let mut commands = Vec::new();
+        for (s, v) in f.commands {
+            match (sequence(&s), Command::parse(v)) {
+                (Ok(q), Ok(c)) => {
+                    own.push((q, Bind::Command(commands.len())));
+                    commands.push(c);
+                }
+                (Err(e), _) | (_, Err(e)) => errs.push(format!("[commands] «{s}»: {e}")),
+            }
+        }
+        let name = |b: &Bind| match b {
+            Bind::Action(a) => info(*a).name.to_string(),
+            Bind::Command(i) => format!("«{}»", commands[*i].run),
+        };
+        let mut map: HashMap<Vec<Key>, Bind> = HashMap::new();
+        for (q, b) in own {
+            if let Some(old) = map.insert(q.clone(), b).filter(|old| *old != b) {
+                errs.push(trf!("«{}» назначена и на {}, и на {}", "“{}” is bound to both {} and {}", show(&q), name(&old), name(&b)));
             }
         }
         for (q, a) in &map {
@@ -316,7 +470,7 @@ impl Keymap {
                 if let Some(b) = map.get(&q[..n]) {
                     errs.push(trf!(
                         "«{}» ({}) недостижима: «{}» уже занята действием {}", "“{}” ({}) is unreachable: “{}” is already bound to {}",
-                        show(q), info(*a).name, show(&q[..n]), info(*b).name
+                        show(q), name(a), show(&q[..n]), name(b)
                     ));
                 }
             }
@@ -325,12 +479,23 @@ impl Keymap {
             errs.sort();
             bail!("{}", errs.join("\n"));
         }
-        Ok(Keymap { map })
+        // новая версия может принести клавишу, которую пользователь уже занял: его выбор важнее
+        let mut yielded = Vec::new();
+        let taken: Vec<Vec<Key>> = map.keys().cloned().collect();
+        for (q, b) in default {
+            match taken.iter().find(|t| t.starts_with(&q) || q.starts_with(t)) {
+                Some(t) => yielded.push(format!("{} ({}) → {}", show(&q), name(&b), name(&map[t]))),
+                None => {
+                    map.insert(q, b);
+                }
+            }
+        }
+        Ok(Keymap { map, commands, yielded })
     }
 
     pub fn step(&self, seq: &[Key]) -> Step {
-        if let Some(a) = self.map.get(seq) {
-            return Step::Run(*a);
+        if let Some(b) = self.map.get(seq) {
+            return Step::Run(*b);
         }
         if self.map.keys().any(|k| k.starts_with(seq)) {
             Step::Pending
@@ -339,22 +504,105 @@ impl Keymap {
         }
     }
 
+    pub fn label(&self, b: Bind) -> &str {
+        match b {
+            Bind::Action(a) => lang::label(info(a).desc),
+            Bind::Command(i) => self.commands[i].label(),
+        }
+    }
+
     /// Продолжения префикса для подсказки which-key.
-    pub fn continuations(&self, prefix: &[Key]) -> Vec<(String, Action)> {
+    pub fn continuations(&self, prefix: &[Key]) -> Vec<(String, &str)> {
         let mut v: Vec<_> = self
             .map
             .iter()
             .filter(|(k, _)| k.len() > prefix.len() && k.starts_with(prefix))
-            .map(|(k, a)| (show(&k[prefix.len()..]), *a))
+            .map(|(k, b)| (show(&k[prefix.len()..]), self.label(*b)))
             .collect();
         v.sort();
         v
     }
 
-    pub fn keys_for(&self, a: Action) -> Vec<String> {
-        let mut v: Vec<_> = self.map.iter().filter(|(_, x)| **x == a).map(|(k, _)| show(k)).collect();
+    fn keys_of(&self, b: Bind) -> Vec<String> {
+        let mut v: Vec<_> = self.map.iter().filter(|(_, x)| **x == b).map(|(k, _)| show(k)).collect();
         v.sort_by_key(|s| (s.chars().count(), s.clone()));
         v
+    }
+
+    pub fn keys_for(&self, a: Action) -> Vec<String> {
+        self.keys_of(Bind::Action(a))
+    }
+
+    /// Команды для `F1`. Без запроса — по разделам, с запросом — самые подходящие сверху.
+    pub fn rows(&self, query: &str) -> Vec<Row> {
+        let own = (0..self.commands.len()).map(Bind::Command);
+        let all = own.chain(ACTIONS.iter().map(|i| Bind::Action(i.action)));
+        let low = query.to_lowercase();
+        let words: Vec<&str> = low.split_whitespace().collect();
+        let mut v: Vec<(u32, Row)> = Vec::new();
+        for b in all {
+            let keys = self.keys_of(b);
+            let category = match b {
+                Bind::Action(a) => info(a).category,
+                Bind::Command(_) => "Свои команды",
+            };
+            // английские слова находятся и в русском интерфейсе, и наоборот
+            let (title, more, other) = match b {
+                Bind::Action(a) => {
+                    let i = info(a);
+                    (self.label(b).to_lowercase(), aliases(a).to_string(), format!("{} {} {} {category} {}", i.desc, lang::english(i.desc), i.name, lang::english(category)))
+                }
+                Bind::Command(i) => (self.label(b).to_lowercase(), self.commands[i].run.to_lowercase(), format!("{category} {}", lang::english(category))),
+            };
+            let other = other.to_lowercase();
+            let score = if !query.is_empty() && keys.iter().any(|k| k == query.trim()) {
+                Some(0)
+            } else {
+                words.iter().map(|w| fits(w, &title, 1).or_else(|| fits(w, &more, 4)).or_else(|| fits(w, &other, 7))).try_fold(0, |a, s| Some(a.max(s?)))
+            };
+            if let Some(n) = score {
+                v.push((n, Row { bind: b, keys: keys.join(", "), title: self.label(b).into(), category: lang::label(category) }));
+            }
+        }
+        v.sort_by_key(|x| x.0);
+        v.into_iter().map(|x| x.1).collect()
+    }
+}
+
+/// Пояснение и примеры своих команд для конца `keymap.toml`.
+pub fn commands_sample() -> &'static str {
+    sample_in(lang::russian())
+}
+
+fn sample_in(ru: bool) -> &'static str {
+    if ru {
+        r#"
+# Свои команды: "клавиши" = "команда". Выполняются в открытой папке; {} заменяется выделенными файлами.
+# Уберите # в начале строки, чтобы включить пример. Подпись для F1: { run = "...", title = "..." }.
+# mode = "terminal" — в окне внизу (по умолчанию), "suspend" — вместо easy-tui, "detach" — отдельная программа.
+[commands]
+# "x d" = "df -Th"
+# "x i" = "df -i"
+# "x u" = "du -sh ."
+# "x b" = "btop"
+# "x c" = { run = "docker compose up -d", title = "Запустить контейнеры" }
+# "x w" = { run = "wc -l {}", title = "Сколько строк в файлах" }
+# "x e" = { run = "code {}", title = "Открыть в VS Code", mode = "detach" }
+"#
+    } else {
+        r#"
+# Your own commands: "keys" = "command". They run in the open folder; {} becomes the selected files.
+# Remove the # at the start of a line to turn an example on. A label for F1: { run = "...", title = "..." }.
+# mode = "terminal" runs in the pane below (default), "suspend" replaces easy-tui, "detach" is a separate app.
+[commands]
+# "x d" = "df -Th"
+# "x i" = "df -i"
+# "x u" = "du -sh ."
+# "x b" = "btop"
+# "x c" = { run = "docker compose up -d", title = "Start containers" }
+# "x w" = { run = "wc -l {}", title = "Count lines in files" }
+# "x e" = { run = "code {}", title = "Open in VS Code", mode = "detach" }
+"#
     }
 }
 
@@ -387,7 +635,7 @@ fn toml_in(ru: bool) -> String {
         let keys: Vec<String> = i.keys.iter().map(|k| format!("{k:?}")).collect();
         s += &format!("{:<18} = [{}]  # {}\n", i.name, keys.join(", "), label(i.desc));
     }
-    s
+    s + sample_in(ru)
 }
 
 #[cfg(test)]
@@ -399,7 +647,7 @@ mod tests {
     }
     fn run(m: &Keymap, s: &str) -> Option<Action> {
         match m.step(&seq(s)) {
-            Step::Run(a) => Some(a),
+            Step::Run(Bind::Action(a)) => Some(a),
             _ => None,
         }
     }
@@ -448,10 +696,52 @@ mod tests {
         assert_eq!(run(&m, "ctrl+q"), Some(Action::Quit));
         assert_eq!(run(&m, "q"), None);
         assert_eq!(run(&m, "t"), Some(Action::NewPanel));
-        let e = Keymap::parse("[keys]\nquit = [\"t\", \"zzz\"]\nfoo = []\npin = [\"s\"]").err().unwrap().to_string();
-        for part in ["“t”", "zzz", "foo", "unreachable"] {
+        let bad = "[keys]\nquit = [\"t\", \"zzz\"]\nnew_panel = [\"t\"]\nfoo = []\npin = [\"s\"]\nsort_name = [\"s n\"]\n\
+            [commands]\n\"t\" = \"df\"\n\"x a\" = \"\"\n\"x b\" = { run = \"b\", mod = 1 }";
+        let e = Keymap::parse(bad).err().unwrap().to_string();
+        for part in ["“t”", "zzz", "foo", "unreachable", "«df»", "x a", "mod"] {
             assert!(e.contains(part), "{part} в {e}");
         }
+    }
+
+    #[test]
+    fn own_commands() {
+        let m = Keymap::parse("[commands]\n\"x d\" = \"df -Th\"\n\"g f\" = { run = \"btop\", title = \"Нагрузка\", mode = \"suspend\" }\nz = \"echo\"").unwrap();
+        let own = |s: &str| match m.step(&seq(s)) {
+            Step::Run(Bind::Command(i)) => m.commands[i].clone(),
+            _ => panic!("{s}"),
+        };
+        assert_eq!((own("x d").run.as_str(), own("x d").mode), ("df -Th", RunMode::Terminal));
+        assert_eq!((own("g f").label(), own("g f").mode), ("Нагрузка", RunMode::Suspend));
+        // сочетания по умолчанию уступают, остальные на месте
+        assert_eq!(own("z").run, "echo");
+        assert_eq!((run(&m, "g h"), m.keys_for(Action::ZoomPreview).len(), m.yielded.len()), (Some(Action::GoHome), 0, 2));
+        assert_eq!(m.rows("нагр")[0].title, "Нагрузка");
+        assert_eq!(m.rows("btop")[0].title, "Нагрузка");
+        let on = sample_in(true).lines().map(|l| l.strip_prefix("# \"").map_or(l.into(), |r| format!("\"{r}"))).collect::<Vec<_>>().join("\n");
+        assert_eq!(Keymap::parse(&on).unwrap().commands.len(), 7);
+    }
+
+    #[test]
+    fn commands_are_found_by_other_words() {
+        let m = Keymap::default();
+        let first = |q: &str| m.rows(q).first().map(|r| r.bind);
+        for (q, a) in [
+            ("упаковать", Action::Compress),
+            ("chmod", Action::Permissions),
+            ("дубли", Action::Duplicates),
+            ("одинак", Action::Duplicates),
+            ("i d", Action::Duplicates),
+            ("D", Action::Delete),
+            ("undo", Action::Undo),
+            ("вернуть", Action::Undo),
+            ("бинды", Action::EditKeys),
+            ("sort size", Action::SortSize),
+        ] {
+            assert_eq!(first(q), Some(Bind::Action(a)), "{q}");
+        }
+        assert!(m.rows("архивы").len() >= 2 && m.rows("абракадабра").is_empty());
+        assert_eq!(m.rows("").len(), ACTIONS.len());
     }
 
     #[test]

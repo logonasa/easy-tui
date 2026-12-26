@@ -41,6 +41,7 @@ pub struct Config {
     pub dirs_first: bool,
     pub sort: SortBy,
     pub sort_repeat_inverts: bool,
+    pub restore_panels: bool,
     pub focus_new_panel: bool,
     pub min_panel_width: u16,
     pub max_columns: u16,
@@ -87,6 +88,7 @@ impl Default for Config {
             dirs_first: true,
             sort: SortBy::Name,
             sort_repeat_inverts: true,
+            restore_panels: true,
             focus_new_panel: true,
             min_panel_width: 32,
             max_columns: 3,
@@ -217,6 +219,8 @@ pub struct Settings {
     pub config: Config,
     pub theme: Theme,
     pub keymap: Keymap,
+    /// Почему `keymap.toml` не подошёл: тогда действуют клавиши по умолчанию.
+    pub keymap_error: Option<String>,
     pub open: Open,
     pub pins: Pins,
     pub layout: Layout,
@@ -299,10 +303,14 @@ pub fn load(dir: &Path) -> Result<Settings> {
         }
         read(&p)?
     };
-    let kp = dir.join("keymap.toml");
-    let text = fs::read_to_string(&kp).unwrap_or_default();
+    // из-за опечатки в клавишах программа не должна перестать запускаться
+    let (keymap, keymap_error) = match read_keymap(dir) {
+        Ok(k) => (k, None),
+        Err(e) => (Keymap::default(), Some(format!("{e:#}"))),
+    };
     Ok(Settings {
-        keymap: Keymap::parse(&text).with_context(|| trf!("ошибки в {}", "errors in {}", kp.display()))?,
+        keymap,
+        keymap_error,
         open: read(&dir.join("open.toml"))?,
         pins: read(&dir.join("pins.toml"))?,
         layout: read(&dir.join("layout.toml")).unwrap_or_default(),
@@ -310,6 +318,32 @@ pub fn load(dir: &Path) -> Result<Settings> {
         config,
         theme,
     })
+}
+
+pub fn read_keymap(dir: &Path) -> Result<Keymap> {
+    let p = dir.join("keymap.toml");
+    Keymap::parse(&fs::read_to_string(&p).unwrap_or_default()).with_context(|| trf!("ошибки в {}", "errors in {}", p.display()))
+}
+
+/// `keymap.toml` для правки. В файл от прежней версии дописывается раздел своих команд с примерами.
+pub fn keymap_to_edit(dir: &Path) -> Result<PathBuf> {
+    let p = dir.join("keymap.toml");
+    let text = match fs::read_to_string(&p) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| p.display().to_string()),
+    };
+    if text.is_empty() {
+        fs::create_dir_all(dir)?;
+        fs::write(&p, keymap::default_toml()).with_context(|| p.display().to_string())?;
+    } else if !text.lines().any(|l| l.trim_start().starts_with("[commands")) {
+        // ссылка на файл из dotfiles должна уцелеть, поэтому дописываем на месте
+        use std::io::Write;
+        let gap = if text.ends_with('\n') { "" } else { "\n" };
+        let mut f = fs::OpenOptions::new().append(true).open(&p).with_context(|| p.display().to_string())?;
+        f.write_all(format!("{gap}{}", keymap::commands_sample()).as_bytes())?;
+    }
+    Ok(p)
 }
 
 pub fn save_layout(dir: &Path, l: &Layout) -> Result<()> {
@@ -353,6 +387,15 @@ mod tests {
         assert_eq!(s.pins.shift(1, true), 1);
         save_pins(&dir, &s.pins).unwrap();
         assert_eq!(load(&dir).unwrap().pins, s.pins);
+        let old = "[keys]\nquit = [\"Q\"]";
+        fs::write(dir.join("keymap.toml"), old).unwrap();
+        for _ in 0..2 {
+            let text = fs::read_to_string(keymap_to_edit(&dir).unwrap()).unwrap();
+            assert!(text.starts_with(old) && text.matches("[commands]").count() == 1);
+        }
+        assert!(load(&dir).unwrap().keymap_error.is_none());
+        fs::write(dir.join("keymap.toml"), "[keys]\nquit = [\"zzz\"]").unwrap();
+        assert!(load(&dir).unwrap().keymap_error.unwrap().contains("zzz"));
         fs::write(dir.join("theme.toml"), "bg = \"red\"").unwrap();
         let e = format!("{:#}", load(&dir).err().unwrap());
         assert!(e.contains("theme.toml") && e.contains("#rrggbb"), "{e}");

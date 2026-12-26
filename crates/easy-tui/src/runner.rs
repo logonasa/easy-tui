@@ -47,6 +47,8 @@ pub struct Runner {
     size: (u16, u16),
     cwd: PathBuf,
     is_shell: bool,
+    /// Своя команда из `keymap.toml`.
+    pub own: bool,
 }
 
 fn nz(n: u16) -> NonZeroU16 {
@@ -128,6 +130,7 @@ impl Runner {
             size,
             cwd: cwd.into(),
             is_shell,
+            own: false,
         })
     }
 
@@ -207,6 +210,27 @@ impl Runner {
             self.write(format!("\x15{line}\r"));
         }
         ok
+    }
+
+    /// Программа заняла экран целиком, как vim или btop.
+    pub fn full_screen(&self) -> bool {
+        self.parser.lock().unwrap().screen().alternate_screen()
+    }
+
+    pub fn is_blank(&self) -> bool {
+        let mut p = self.parser.lock().unwrap();
+        textsel::top(&mut p) == 0 && p.screen().contents().trim().is_empty()
+    }
+
+    /// Код завершения, если он уже известен.
+    pub fn exit_code(&mut self) -> Option<u32> {
+        for _ in 0..10 {
+            if let Ok(Some(s)) = self.child.try_wait() {
+                return Some(s.exit_code());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        None
     }
 
     pub fn keep_after_exit(&self) -> bool {

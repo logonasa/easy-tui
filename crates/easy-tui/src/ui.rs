@@ -1,17 +1,20 @@
 //! Отрисовка. Рисуются только видимые строки, поэтому размер каталога на скорость не влияет.
 use easy_tui_core::{lang, tr, trf};
 use crate::app::{Grep, App, Finder, Focus, Modal, Purpose, RunnerView, Section};
+use crate::commands::Help;
 use crate::drag::{Origin, Place};
 use crate::edit::Edit;
 use crate::search::Hit;
 use crate::icons::Icons;
 use crate::markdown::fit;
+use crate::places::Frequent;
 use crate::preview::{clean, fmt_time, mode_string};
 use crate::stores::{Stores, View};
 use crate::theme::{lerp, Palette};
 use easy_tui_core::archive::{ExtractTo, FORMATS};
 use easy_tui_core::entry::human_size;
-use easy_tui_core::keymap::{Action, ACTIONS};
+use easy_tui_core::arcfs;
+use easy_tui_core::keymap::Action;
 use easy_tui_core::storage::{self, How, KINDS};
 use easy_tui_core::tasks::{Kind, Status};
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -245,7 +248,8 @@ fn panel(f: &mut Frame, a: &mut App, i: usize, r: Rect) {
     let git = pn.git.as_ref().map(|g| branch(g, a.icons, r.width as usize / 3));
     let used = 8 + git.as_ref().map_or(0, |g| g.width());
     let head = short_path(&pn.path.display().to_string(), (r.width as usize).saturating_sub(used));
-    let mut top = title(a.icons.pick("\u{f07c}", "", ""), &head, active, &p);
+    let icon = if arcfs::holds(&pn.path) { a.icons.pick("\u{f1c6}", "▥", "") } else { a.icons.pick("\u{f07c}", "", "") };
+    let mut top = title(icon, &head, active, &p);
     if let Some(g) = git {
         top.push_span(Span::styled(g, Style::new().fg(p.aqua)));
     }
@@ -674,6 +678,7 @@ fn footer(f: &mut Frame, a: &App, r: Rect) {
         }
         s.push(Span::styled(format!(" {} ", clean(&path)), Style::new().fg(p.fg)));
         let hint = match a.focus {
+            Focus::Files if arcfs::holds(&pn.path) => tr!("внутри архива · Ctrl+C копировать · E распаковать всё", "inside an archive · Ctrl+C copy · E extract all"),
             Focus::Files => "",
             Focus::Sidebar => tr!("Enter перейти · d открепить · J/K переставить · Esc назад", "Enter open · d unpin · J/K reorder · Esc back"),
             Focus::Processes => tr!("Enter подробности · d отменить/убрать · D очистить · P развернуть · Esc назад", "Enter details · d cancel/remove · D clear · P expand · Esc back"),
@@ -712,7 +717,7 @@ fn chords(f: &mut Frame, a: &App, foot: Rect) {
     for (i, (k, act)) in v.iter().enumerate() {
         put(f, inner, i, Line::from(vec![
             Span::styled(format!(" {k:<7}"), Style::new().fg(p.orange).add_modifier(Modifier::BOLD)),
-            Span::styled(lang::label(easy_tui_core::keymap::info(*act).desc), Style::new().fg(p.fg)),
+            Span::styled(clean(act), Style::new().fg(p.fg)),
         ]));
     }
 }
@@ -752,11 +757,19 @@ fn modal(f: &mut Frame, a: &mut App, area: Rect) {
     let Some(mut m) = a.modal.take() else { return };
     match &mut m {
         Modal::Input { purpose: Purpose::Filter | Purpose::Search(_), .. } => {}
-        Modal::Input { title, edit, .. } => {
+        Modal::Input { title, edit, purpose } => {
             let r = popup(f, area, 64, 3, title, tr!("Enter — готово, Esc — отмена", "Enter to confirm, Esc to cancel"), &p);
-            edit_line(f, r, "", edit, true, false, &p);
+            edit_line(f, r, "", edit, true, matches!(purpose, Purpose::ArchivePassword { .. }), &p);
         }
-        Modal::Help { filter, scroll } => help(f, a, area, filter, scroll),
+        Modal::Help(h) => help(f, a, area, h),
+        Modal::Frequent(x) => frequent(f, a, area, x),
+        Modal::Diff(d) => crate::diff::draw(f, a, area, d),
+        Modal::Archive { path, sel } => {
+            let n = clean(&path.file_name().unwrap_or_default().to_string_lossy());
+            let r = popup(f, area, 56, 5, &n, tr!("Enter — выбрать, Esc — отмена", "Enter to select, Esc to cancel"), &p);
+            a.areas.menu = r;
+            list(f, r, &crate::arc::CHOICES.map(|s| lang::label(s).to_string()), Some(*sel), &p);
+        }
         Modal::Confirm { title, lines, .. } => {
             let h = (lines.len() as u16 + 4).min(area.height * 2 / 3).max(5);
             let r = popup(f, area, 64, h, title, tr!("Enter или y — да, Esc или n — нет", "Enter or y for yes, Esc or n for no"), &p);
@@ -952,31 +965,64 @@ fn hit_line(h: &Hit, on: bool, w: usize, p: &Palette) -> Line<'static> {
     ])
 }
 
-fn help(f: &mut Frame, a: &App, area: Rect, filter: &Edit, scroll: &mut usize) {
+fn help(f: &mut Frame, a: &App, area: Rect, h: &mut Help) {
     let p = &a.pal;
-    let r = popup(f, area, 80, area.height.saturating_sub(2), tr!("Горячие клавиши", "Keyboard shortcuts"), tr!("ввод — фильтр, ↑↓ — прокрутка, Esc — закрыть", "type to filter, ↑↓ to scroll, Esc to close"), p);
-    edit_line(f, row(r, 0), tr!("Фильтр: ", "Filter: "), filter, true, false, p);
-    let q = filter.get().to_lowercase();
-    let (mut v, mut cat) = (Vec::new(), "");
-    for i in ACTIONS {
-        let keys = a.set.keymap.keys_for(i.action).join(", ");
-        let hay = format!("{keys} {} {} {}", lang::label(i.desc), lang::label(i.category), i.name).to_lowercase();
-        if keys.is_empty() || !hay.contains(&q) {
+    let hint = tr!("↑↓ и Enter — выполнить, Esc — закрыть", "↑↓ and Enter to run, Esc to close");
+    let r = popup(f, area, 86, area.height.saturating_sub(2), tr!("Команды и клавиши", "Commands and keys"), hint, p);
+    edit_line(f, row(r, 0), tr!("Найти: ", "Find: "), &h.filter, true, false, p);
+    h.body = Rect { y: r.y + 2, height: r.height.saturating_sub(2), ..r };
+    let (rows, w) = (h.body.height as usize, r.width as usize);
+    h.scroll(rows);
+    if h.lines.is_empty() {
+        return put(f, h.body, 0, Line::styled(tr!("ничего не нашлось, попробуйте другое слово", "nothing found, try another word"), Style::new().fg(p.muted)));
+    }
+    for (y, i) in (h.top..h.lines.len()).take(rows).enumerate() {
+        let Some(n) = h.lines[i] else {
+            // название раздела стоит прямо над его первой командой
+            if let Some(c) = h.lines.get(i + 1).copied().flatten().map(|n| h.rows[n].category) {
+                put(f, h.body, y, Line::styled(c, Style::new().fg(p.orange).add_modifier(Modifier::BOLD)));
+            }
             continue;
-        }
-        if i.category != cat {
-            cat = i.category;
-            v.push(Line::default());
-            v.push(Line::styled(lang::label(cat), Style::new().fg(p.orange).add_modifier(Modifier::BOLD)));
-        }
-        v.push(Line::from(vec![
-            Span::styled(format!("  {}", fit(&keys, 20)), Style::new().fg(p.yellow)),
-            Span::styled(lang::label(i.desc), Style::new().fg(p.fg)),
+        };
+        let (x, on) = (&h.rows[n], i == h.sel);
+        let bg = Style::new().bg(if on { p.cursor } else { p.panel });
+        put(f, h.body, y, Line::from(vec![
+            Span::styled(if on { "> " } else { "  " }, bg.fg(p.orange)),
+            Span::styled(fit(&x.keys, 20), bg.fg(p.yellow)),
+            Span::styled(fit(&format!(" {}", clean(&x.title)), w.saturating_sub(22)), bg.fg(if on { p.yellow } else { p.fg })),
         ]));
     }
-    let body = Rect { y: r.y + 1, height: r.height.saturating_sub(1), ..r };
-    *scroll = (*scroll).min(v.len().saturating_sub(body.height as usize));
-    f.render_widget(Paragraph::new(v).scroll((*scroll as u16, 0)), body);
+}
+
+/// Частые папки: сначала имя, следом весь путь.
+fn frequent(f: &mut Frame, a: &App, area: Rect, x: &mut Frequent) {
+    let p = &a.pal;
+    let hint = tr!("Enter — перейти, Delete — забыть папку, Esc — закрыть", "Enter to go, Delete to forget a folder, Esc to close");
+    let r = popup(f, area, 90, area.height * 2 / 3, tr!("Частые папки", "Frequent folders"), hint, p);
+    edit_line(f, row(r, 0), "> ", &x.edit, true, false, p);
+    x.body = Rect { y: r.y + 2, height: r.height.saturating_sub(2), ..r };
+    let h = x.body.height as usize;
+    x.top = window(x.sel, h, x.shown.len());
+    if x.shown.is_empty() {
+        let s = match (x.busy, x.edit.text.is_empty()) {
+            (true, _) => tr!("загрузка…", "loading…"),
+            (_, true) => tr!("Здесь появятся папки, в которых вы бываете.", "Folders you visit will appear here."),
+            _ => tr!("ничего не нашлось", "nothing found"),
+        };
+        return put(f, x.body, 0, Line::styled(s, Style::new().fg(p.muted)));
+    }
+    let w = r.width as usize;
+    let name = |d: &std::path::Path| clean(&d.file_name().unwrap_or(d.as_os_str()).to_string_lossy());
+    let col = x.shown.iter().take(50).map(|d| name(d).width()).max().unwrap_or(0).clamp(8, w / 3) + 2;
+    for (i, d) in x.shown.iter().enumerate().skip(x.top).take(h) {
+        let on = i == x.sel;
+        let bg = Style::new().bg(if on { p.cursor } else { p.panel });
+        put(f, x.body, i - x.top, Line::from(vec![
+            Span::styled(if on { "> " } else { "  " }, bg.fg(p.orange)),
+            Span::styled(fit(&name(d), col), bg.fg(if on { p.yellow } else { p.blue }).add_modifier(Modifier::BOLD)),
+            Span::styled(fit(&short_path(&d.display().to_string(), w.saturating_sub(col + 2)), w.saturating_sub(col + 2)), bg.fg(p.muted)),
+        ]));
+    }
 }
 
 /// Хранилища: список, выбор вида, форма подключения.

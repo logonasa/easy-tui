@@ -1,9 +1,8 @@
 //! Планировщик фоновых операций: очередь и фиксированное число рабочих потоков.
-use crate::tr;
 use crate::archive::{self, Compress, Extract};
 use crate::fsops::{self, Conflict, Ctx, Progress};
 use crate::undo::{self, Step};
-use crate::CancellationToken;
+use crate::{arcfs, tr, CancellationToken};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
@@ -232,6 +231,7 @@ fn run(job: Job, task: &Task, o: &Options) -> Result<Vec<PathBuf>> {
         o.seven_zip.as_deref().context(tr!("7-Zip не найден: установите 7zz, 7z или 7za (см. easy-tui --check)", "7-Zip not found: install 7zz, 7z or 7za (see easy-tui --check)"))
     };
     match job {
+        Job::Paste { items, dest, policy, .. } if items.iter().any(|p| arcfs::is_inside(p)) => arcfs::copy_out(&items, &dest, policy, &ctx),
         Job::Paste { items, dest, cut, policy } => fsops::paste(&items, &dest, cut, policy, &ctx),
         Job::Trash(v) => fsops::trash(&v, &ctx).map(|_| vec![]),
         Job::Delete(v) => fsops::delete(&v, &ctx).map(|_| vec![]),

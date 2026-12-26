@@ -662,7 +662,7 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
 name = "easy-tui"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -690,6 +690,7 @@ dependencies = [
  "resvg",
  "serde_json",
  "sha2 0.11.3",
+ "similar",
  "syntect",
  "tar",
  "tempfile",
@@ -703,21 +704,25 @@ dependencies = [
 
 [[package]]
 name = "easy-tui-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "dirs",
+ "flate2",
  "getrandom 0.4.4",
  "libc",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "sysinfo",
+ "tar",
  "tempfile",
  "tokio-util",
  "toml",
  "trash",
  "windows-sys 0.61.2",
+ "zip",
 ]
 
 [[package]]
@@ -2630,6 +2635,15 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
+
+[[package]]
+name = "similar"
+version = "3.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bfe70f49889649adf3570fc2c89c7c8a858f05539d5b5befe3707c66483f24e"
+dependencies = [
+ "bstr",
+]
 
 [[package]]
 name = "simplecss"

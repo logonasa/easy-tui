@@ -15,6 +15,7 @@ dirs_first = true            # folders always come first
 sort = "name"                # name | mtime | ctime | size
 sort_repeat_inverts = true   # repeating "s s" reverses the order
 
+restore_panels = true        # start with the panels from last time; easy-tui FOLDER opens just that folder
 focus_new_panel = true       # t moves to the new panel right away
 min_panel_width = 32
 max_columns = 3              # file panels in a row

@@ -1,6 +1,9 @@
 //! Состояние приложения и реакция на события. Ввод-вывод здесь не выполняется:
 //! он уходит в фоновые потоки, а результат возвращается сообщением `Msg`.
 use easy_tui_core::{tr, trf};
+use crate::commands::Help;
+use crate::diff::{self, Diff};
+use crate::places::Frequent;
 use crate::stores::{self, Stores};
 use crate::edit::Edit;
 use crate::icons::Icons;
@@ -13,12 +16,15 @@ use crate::textsel::TextSel;
 use crate::theme::Palette;
 use crate::tools::{self, Tool};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use easy_tui_core::arcfs;
 use easy_tui_core::archive::{self, Compress, Extract, ExtractTo};
 use easy_tui_core::config::{RunMode, Settings};
 use easy_tui_core::entry::{self, Entry, Sort, SortBy};
 use easy_tui_core::fsops::Conflict;
-use easy_tui_core::keymap::{info, Action, Code, Key, Step};
+use easy_tui_core::folders::Folder;
+use easy_tui_core::keymap::{info, Action, Bind, Code, Key, Step};
 use easy_tui_core::places::{self, Place};
+use easy_tui_core::session::Session;
 use easy_tui_core::storage::{self, Storage};
 use easy_tui_core::git;
 use easy_tui_core::journal::{self, Journal, Taken};
@@ -57,6 +63,13 @@ pub enum Msg {
     Launch(PathBuf, Launch),
     Wake,
     Say(String),
+    /// Строка состояния: текст и признак ошибки.
+    Status(String, bool),
+    /// Архив прочитан: в какой панели, пробовали ли пароль и что вышло.
+    Mounted { panel: u64, path: PathBuf, tried: bool, result: Result<bool, Option<String>> },
+    Folders(u64, Vec<Folder>),
+    Diff(u64, Result<diff::Outcome, String>),
+    KeysChanged,
     /// Приняты файлы из другого окна.
     Dropped { dest: PathBuf, items: Vec<PathBuf>, staging: Option<PathBuf> },
     TypePaths(Vec<PathBuf>),
@@ -116,6 +129,8 @@ pub enum Purpose {
     Rename(PathBuf),
     Filter,
     Search(usize),
+    /// `open` — архив уже открыт, но файлы в нём зашифрованы.
+    ArchivePassword { path: PathBuf, open: bool },
 }
 
 pub enum Yes {
@@ -174,7 +189,7 @@ impl Drop for Finder {
 }
 
 pub enum Modal {
-    Help { filter: Edit, scroll: usize },
+    Help(Box<Help>),
     Input { title: String, edit: Edit, purpose: Purpose },
     Confirm { title: String, lines: Vec<String>, yes: Yes },
     Compress { names: Vec<PathBuf>, name: Edit, format: usize, level: u8, password: Edit, field: usize },
@@ -185,6 +200,9 @@ pub enum Modal {
     Text { title: String, text: String, scroll: usize },
     Exec { path: PathBuf, sel: usize },
     Drop { items: Vec<PathBuf>, dest: PathBuf, sel: usize, at: Position },
+    Archive { path: PathBuf, sel: usize },
+    Frequent(Box<Frequent>),
+    Diff(Box<Diff>),
     Stores(Box<Stores>),
     Tool(Box<Tool>),
 }
@@ -192,6 +210,8 @@ pub enum Modal {
 /// Работа, для которой TUI должен на время отдать терминал.
 pub enum Suspend {
     Command(Vec<String>, PathBuf),
+    /// Своя команда: быстрый вывод не должен мелькнуть и исчезнуть.
+    Shell(Vec<String>, PathBuf),
     Fzf(PathBuf, PathBuf),
     BulkRename(Vec<PathBuf>, Vec<String>),
 }
@@ -240,6 +260,11 @@ pub struct App {
     pub status: Option<(String, bool, Instant)>,
     pub runner: Option<Runner>,
     pub runner_view: RunnerView,
+    /// Терминал, уступивший место своей команде.
+    pub parked: Option<Runner>,
+    /// Развернуть окно, если команда займёт экран целиком; уже развёрнуто.
+    pub expand: bool,
+    pub expanded: bool,
     pub areas: Areas,
     pub preview: Option<Arc<Preview>>,
     pub preview_key: Option<preview::Key>,
@@ -257,13 +282,13 @@ pub struct App {
     last_grep: String,
     page: (PathBuf, usize),
     preview_cancel: CancellationToken,
-    cache: Vec<(preview::Key, Arc<Preview>)>,
+    pub cache: Vec<(preview::Key, Arc<Preview>)>,
     dir_sizes: HashMap<PathBuf, (Option<SystemTime>, u64)>,
     history: Vec<PathBuf>,
     undo: Journal,
     /// Идущие отмены: номер операции и число прежних неудач.
     undoing: Vec<(u64, u8)>,
-    git: Option<PathBuf>,
+    pub git: Option<PathBuf>,
     pub gen: u64,
     polling: bool,
     pub suspend: Option<Suspend>,
@@ -293,6 +318,14 @@ pub struct App {
     pub staging: Vec<(u64, PathBuf)>,
     pub quit: bool,
     pub anim: usize,
+    /// Архив сейчас читается.
+    pub mounting: Option<CancellationToken>,
+    /// Папка активной панели и сколько секунд в ней стоят.
+    pub stay: (PathBuf, u8),
+    /// Запоминать ли панели; что уже записано.
+    pub keep_session: bool,
+    pub saved_session: Session,
+    pub keys_time: Option<SystemTime>,
 }
 
 pub fn to_key(k: &KeyEvent) -> Option<Key> {
@@ -323,6 +356,8 @@ pub fn to_key(k: &KeyEvent) -> Option<Key> {
 }
 
 fn mtime(p: &Path) -> Option<SystemTime> {
+    let arc = arcfs::outer(p);
+    let p = arc.as_deref().unwrap_or(p);
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
@@ -352,7 +387,7 @@ fn dirs_home() -> PathBuf {
 }
 
 impl App {
-    pub fn new(set: Settings, env: Env, tx: UnboundedSender<Msg>, rt: Handle, start: PathBuf) -> App {
+    pub fn new(set: Settings, env: Env, tx: UnboundedSender<Msg>, rt: Handle, start: PathBuf, last: Session) -> App {
         let t = tx.clone();
         let opts = Options {
             workers: set.config.workers,
@@ -389,6 +424,9 @@ impl App {
             status: None,
             runner: None,
             runner_view: RunnerView::Hidden,
+            parked: None,
+            expand: false,
+            expanded: false,
             areas: Areas::default(),
             preview: None,
             preview_key: None,
@@ -428,8 +466,28 @@ impl App {
             staging: vec![],
             quit: false,
             anim: 0,
+            mounting: None,
+            stay: Default::default(),
+            keep_session: false,
+            saved_session: Session::default(),
+            keys_time: None,
         };
-        a.add_panel(start);
+        a.keys_time = crate::commands::keys_time(&a.set.dir);
+        for t in &last.tabs {
+            a.add_panel(t.path.clone());
+            let p = a.panels.last_mut().expect("just added");
+            p.sort = Sort { by: t.sort, invert: t.invert, ..p.sort };
+            p.show_hidden = t.hidden;
+            a.load(a.panels.len() - 1, t.path.clone(), t.file.clone());
+        }
+        a.active = last.active;
+        if a.panels.is_empty() {
+            a.active = 0;
+            a.add_panel(start);
+        }
+        if let Some(e) = a.set.keymap_error.take() {
+            a.keys_problem(&e);
+        }
         a.poll(true);
         a
     }
@@ -521,7 +579,9 @@ impl App {
                 return;
             }
         };
-        for e in v.iter_mut().filter(|e| e.is_dir) {
+        // в архиве размеры папок известны сразу
+        let inside = arcfs::holds(&path);
+        for e in v.iter_mut().filter(|e| e.is_dir && !inside) {
             e.size = self.dir_sizes.get(&e.path).filter(|(m, _)| *m == e.mtime).map(|x| x.1);
         }
         let p = &mut self.panels[i];
@@ -530,7 +590,7 @@ impl App {
         }
         p.set_entries(path.clone(), v);
         p.dir_mtime = t;
-        if self.history.last() != Some(&path) {
+        if !inside && self.history.last() != Some(&path) {
             self.history.retain(|h| *h != path);
             self.history.push(path);
         }
@@ -549,7 +609,7 @@ impl App {
             }
             c.cancel();
         }
-        if storage::is_remote(&p.path) || p.git_next > Instant::now() {
+        if storage::is_remote(&p.path) || p.git_next > Instant::now() || arcfs::holds(&p.path) {
             return;
         }
         let (id, path, cancel) = (p.id, p.path.clone(), CancellationToken::new());
@@ -571,7 +631,7 @@ impl App {
     fn want_sizes(&mut self, i: usize) {
         let p = &self.panels[i];
         // обходить дерево по сети слишком долго
-        if p.sort.by != SortBy::Size || storage::is_remote(&p.path) {
+        if p.sort.by != SortBy::Size || storage::is_remote(&p.path) || arcfs::holds(&p.path) {
             return;
         }
         let todo: Vec<PathBuf> =
@@ -596,6 +656,11 @@ impl App {
 
     /// Раз в секунду: не изменились ли открытые каталоги; диски — реже.
     pub fn poll(&mut self, disks: bool) {
+        self.count_visit();
+        self.drop_archives();
+        if disks {
+            self.save_session(false);
+        }
         if std::mem::replace(&mut self.polling, true) {
             return; // прошлый опрос ещё идёт, например завис сетевой диск
         }
@@ -604,7 +669,11 @@ impl App {
         }
         let v: Vec<_> = self.panels.iter().map(|p| (p.id, p.path.clone(), p.dir_mtime)).collect();
         let st = self.storage.clone();
+        let (dir, keys) = (self.set.dir.clone(), self.keys_time);
         self.bg(move |tx| {
+            if crate::commands::keys_time(&dir) != keys {
+                let _ = tx.send(Msg::KeysChanged);
+            }
             if disks {
                 let mut v = places::disks();
                 v.extend(st.places());
@@ -878,6 +947,12 @@ impl App {
                 }
             },
             Msg::Launch(p, l) => self.launch(p, l),
+            Msg::Status(s, true) => self.err(s),
+            Msg::Status(s, false) => self.say(s),
+            Msg::Mounted { panel, path, tried, result } => self.on_mounted(panel, path, tried, result),
+            Msg::Folders(gen, v) => self.on_folders(gen, v),
+            Msg::Diff(gen, r) => self.on_diff(gen, r),
+            Msg::KeysChanged => self.reload_keys(),
             Msg::Say(s) => {
                 if self.receiving.is_some() {
                     self.say(s);
@@ -900,21 +975,7 @@ impl App {
             }
             #[cfg(unix)]
             Msg::Dnd(p) => self.on_dnd(p),
-            Msg::Wake => {
-                if self.runner.as_ref().is_some_and(|r| !r.is_alive()) {
-                    let r = self.runner.take().expect("checked");
-                    if self.focus == Focus::Runner {
-                        self.focus = Focus::Files;
-                    }
-                    // вывод программы оставляем на экране, оболочку после exit закрываем
-                    if r.keep_after_exit() {
-                        self.runner = Some(r);
-                        self.say(tr!("программа завершилась; ` закрывает окно", "the program has exited; ` closes the window"));
-                    } else {
-                        self.runner_view = RunnerView::Hidden;
-                    }
-                }
-            }
+            Msg::Wake => self.runner_woke(),
         }
     }
 
@@ -1012,7 +1073,13 @@ impl App {
         }
         if self.focus == Focus::Runner {
             match self.set.keymap.step(&[k]) {
-                Step::Run(Action::LeaveRunner) => self.focus = Focus::Files,
+                Step::Run(Bind::Action(Action::LeaveRunner)) => {
+                    self.focus = Focus::Files;
+                    // развёрнутая команда закрывала бы файлы, к которым вернулись
+                    if std::mem::take(&mut self.expanded) {
+                        self.runner_view = RunnerView::Split;
+                    }
+                }
                 _ => {
                     if let Some(r) = &self.runner {
                         r.key(raw);
@@ -1027,10 +1094,10 @@ impl App {
         }
         self.chord.push(k);
         match self.set.keymap.step(&self.chord) {
-            Step::Run(a) => {
+            Step::Run(b) => {
                 self.chord.clear();
                 self.status = None;
-                self.act(a);
+                self.run(b);
             }
             Step::Pending => {}
             Step::Miss => self.chord.clear(),
@@ -1191,7 +1258,7 @@ impl App {
             let size = |p: &PathBuf| match std::fs::symlink_metadata(p) {
                 Ok(m) if m.is_dir() => entry::dir_size(p, &c).unwrap_or(0),
                 Ok(m) => m.len(),
-                Err(_) => 0,
+                Err(_) => arcfs::stat(p).map_or(0, |s| s.size),
             };
             let _ = tx.send(Msg::ClipSize(gen, v.iter().map(size).sum()));
         });
@@ -1228,6 +1295,9 @@ impl App {
         if files_only && self.focus != Focus::Files {
             return;
         }
+        if self.refuse_in_archive(a) {
+            return;
+        }
         let clear = self.set.config.clear_selection_on_move;
         let page = self.areas.panels.iter().find(|p| p.0 == self.active).map_or(10, |p| p.1.height.saturating_sub(3).max(1)) as isize;
         match a {
@@ -1245,9 +1315,18 @@ impl App {
             }
             Action::EnterDir | Action::Open => {
                 let Some(e) = self.panel().current().cloned() else { return };
+                let arc = !e.broken && archive::is_archive(&e.name);
                 if e.is_dir {
                     self.cd(e.path, None);
+                } else if a == Action::EnterDir && arc && !self.set.config.enter_opens_files {
+                    self.open_archive(e.path, None);
                 } else if a == Action::Open || self.set.config.enter_opens_files {
+                    if arc && self.ask_archive(&e) {
+                        return;
+                    }
+                    if arcfs::is_inside(&e.path) {
+                        return self.open_from_archive(e);
+                    }
                     let (cfg, open) = (self.set.config.clone(), self.set.open.clone());
                     self.bg(move |tx| {
                         let l = opener::plan(&e, &cfg, &open);
@@ -1393,6 +1472,7 @@ impl App {
             Action::SyncPanels => self.open_sync(),
             Action::Duplicates => self.open_dupes(),
             Action::Permissions => self.open_perms(),
+            Action::Diff => self.open_diff(),
             Action::CopyPath => {
                 let v: Vec<String> = self.panel().targets().iter().map(|p| p.display().to_string()).collect();
                 self.copy_text(&v.join("\n"), tr!("путь скопирован", "path copied"));
@@ -1463,21 +1543,16 @@ impl App {
                     Some(Modal::Compress { names, name: Edit::new(&stem), format: 0, level: 5, password: Edit::default(), field: 0 });
             }
             Action::Extract => {
+                if let Some(a) = arcfs::outer(&self.cwd()) {
+                    return self.extract_window(vec![a]);
+                }
                 let v = self.panel().targets();
                 let ok = |p: &PathBuf| archive::is_archive(&p.file_name().unwrap_or_default().to_string_lossy());
                 if v.is_empty() || !v.iter().all(ok) {
                     self.err(tr!("выберите архивы для распаковки", "select archives to extract"));
                     return;
                 }
-                self.modal = Some(Modal::Extract {
-                    archives: v,
-                    dest: self.cwd(),
-                    to: ExtractTo::Subdir,
-                    overwrite: false,
-                    password: Edit::default(),
-                    field: 0,
-                    note: String::new(),
-                });
+                self.extract_window(v);
             }
             Action::GoHome => self.cd(dirs_home(), None),
             Action::GoDownloads => {
@@ -1488,6 +1563,7 @@ impl App {
                     self.err(trf!("каталога {} нет", "folder {} does not exist", p.display()));
                 }
             }
+            Action::GoFrequent => self.open_frequent(),
             Action::GoStorage => self.open_stores(),
             Action::GoConfig => {
                 let c = &self.set.config.config_dir;
@@ -1531,7 +1607,8 @@ impl App {
                 self.reload_all();
                 self.poll(true);
             }
-            Action::Help => self.modal = Some(Modal::Help { filter: Edit::default(), scroll: 0 }),
+            Action::EditKeys => self.edit_keys(),
+            Action::Help => self.open_help(),
             Action::Quit => {
                 let n = self.tasks.active();
                 let up = self.storage.uploads();
@@ -1552,6 +1629,9 @@ impl App {
     /// Вставка: свой буфер или системный, смотря куда копировали позже. `text` — что прислал терминал.
     fn paste(&mut self, policy: Conflict, text: Option<String>) {
         let dest = self.cwd();
+        if self.refuse_in_archive(Action::PasteNew) {
+            return;
+        }
         if !sysclip::available() {
             return self.paste_own(dest, policy);
         }
@@ -1623,7 +1703,7 @@ impl App {
         if r.width > 2 { (r.height - 2, r.width - 2) } else { (24, 80) }
     }
 
-    fn start_runner(&mut self, argv: Vec<String>, cwd: PathBuf, shell: bool) -> bool {
+    pub fn start_runner(&mut self, argv: Vec<String>, cwd: PathBuf, shell: bool) -> bool {
         let tx = self.tx.clone();
         let wake = move || {
             let _ = tx.send(Msg::Wake);
@@ -1642,8 +1722,11 @@ impl App {
     }
 
     fn focus_runner(&mut self) {
-        let cwd = self.cwd();
+        let cwd = self.real_cwd();
         if self.runner.as_ref().is_none_or(|r| !r.is_alive()) {
+            self.runner = self.parked.take().filter(Runner::is_alive);
+        }
+        if self.runner.is_none() {
             let sh = default_shell(&self.set.config.shell);
             if !self.start_runner(sh, cwd, true) {
                 return;
@@ -1657,9 +1740,11 @@ impl App {
     }
 
     fn toggle_runner(&mut self) {
-        if self.runner.as_ref().is_some_and(|r| !r.is_alive()) {
-            self.runner = None;
-            self.runner_view = RunnerView::Hidden;
+        let dead = self.runner.as_ref().is_some_and(|r| !r.is_alive());
+        if dead && self.runner_view != RunnerView::Hidden {
+            self.close_runner();
+        } else if dead {
+            self.runner_view = RunnerView::Split; // команда закончилась, пока её окно было спрятано
         } else if self.runner_view == RunnerView::Hidden {
             self.runner_view = RunnerView::Split;
             self.focus_runner();
@@ -1668,7 +1753,7 @@ impl App {
         }
     }
 
-    fn launch(&mut self, path: PathBuf, l: Launch) {
+    pub fn launch(&mut self, path: PathBuf, l: Launch) {
         let cwd = path.parent().map_or_else(|| self.cwd(), Path::to_path_buf);
         match l {
             Launch::Fail(e) => self.err(e),
@@ -1829,7 +1914,7 @@ impl App {
     /// Переход к найденному: каталог — войти, файл — встать на него.
     pub fn jump(&mut self, p: PathBuf) {
         self.focus = Focus::Files;
-        if p.is_dir() {
+        if p.is_dir() || arcfs::stat(&p).is_some_and(|s| s.is_dir) {
             self.cd(p, None);
         } else if let Some(d) = p.parent() {
             if self.panel().current().is_none_or(|e| e.path != p) && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
@@ -1862,7 +1947,8 @@ impl App {
                 f.sel = 0;
                 self.rematch();
             }
-            Some(Modal::Help { scroll, .. }) => *scroll = 0,
+            Some(Modal::Help(_)) => self.help_changed(),
+            Some(Modal::Frequent(_)) => self.frequent_changed(),
             Some(Modal::GoTo { edit, gen, .. }) => {
                 self.gen += 1;
                 *gen = self.gen;
@@ -1890,6 +1976,19 @@ impl App {
             }
             return;
         }
+        // команда из F1 может открыть своё окно: оно важнее закрывающегося
+        let rest = match &mut m {
+            Modal::Help(h) if k.code != Code::Esc => Some(self.help_key(h, raw, k)),
+            Modal::Frequent(w) if k.code != Code::Esc => Some(self.frequent_key(w, raw, k)),
+            Modal::Diff(d) => Some(self.diff_key(d, k)),
+            _ => None,
+        };
+        if let Some(keep) = rest {
+            if keep {
+                self.modal = Some(m);
+            }
+            return;
+        }
         if k.code == Code::Esc {
             match m {
                 Modal::Input { purpose: Purpose::Filter, .. } => {
@@ -1907,15 +2006,26 @@ impl App {
         let enter = k.code == Code::Enter;
         let mut changed = false;
         match &mut m {
-            Modal::Stores(_) | Modal::Tool(_) => {} // обработано выше
-            Modal::Help { filter, scroll } => match k.code {
-                Code::Up => *scroll = scroll.saturating_sub(1),
-                Code::Down => *scroll += 1,
-                Code::PageUp => *scroll = scroll.saturating_sub(10),
-                Code::PageDown => *scroll += 10,
-                Code::F(1) | Code::Enter => return,
-                _ => changed = filter.key(raw),
-            },
+            Modal::Stores(_) | Modal::Tool(_) | Modal::Help(_) | Modal::Frequent(_) | Modal::Diff(_) => {} // обработано выше
+            Modal::Archive { path, sel } => {
+                let pick = match k.code {
+                    Code::Up | Code::Char('k') => {
+                        *sel = (*sel + 2) % 3;
+                        None
+                    }
+                    Code::Down | Code::Char('j') | Code::Tab => {
+                        *sel = (*sel + 1) % 3;
+                        None
+                    }
+                    Code::Char(c @ '1'..='3') => Some(c as usize - '1' as usize),
+                    Code::Enter => Some(*sel),
+                    _ => None,
+                };
+                if let Some(i) = pick {
+                    self.choose_archive(path.clone(), i);
+                    return;
+                }
+            }
             Modal::Text { scroll, .. } => match k.code {
                 Code::Up | Code::Char('k') => *scroll = scroll.saturating_sub(1),
                 Code::Down | Code::Char('j') => *scroll += 1,
@@ -2133,6 +2243,7 @@ impl App {
     fn entered(&mut self, s: String, purpose: Purpose) {
         match purpose {
             Purpose::Filter => {}
+            Purpose::ArchivePassword { path, open } => self.archive_password(path, open, s),
             Purpose::Search(_) => {
                 if !s.is_empty() && !self.pm().find(false, true) {
                     self.say(tr!("совпадений нет", "no matches"));
@@ -2173,6 +2284,7 @@ impl App {
             }
         }
         self.preview_key = None;
+        self.reload_keys();
     }
 
     /// Нужна ли частая перерисовка.
@@ -2182,9 +2294,14 @@ impl App {
             || matches!(&self.modal, Some(Modal::Find(f)) if f.walking)
             || matches!(&self.modal, Some(Modal::Grep(g)) if g.busy)
             || matches!(&self.modal, Some(Modal::Tool(t)) if t.busy)
+            || matches!(&self.modal, Some(Modal::Diff(d)) if d.busy)
     }
 
     pub fn shutdown(&mut self) {
+        self.save_session(true);
+        if let Some(c) = &self.mounting {
+            c.cancel();
+        }
         self.preview_cancel.cancel();
         for p in &self.panels {
             p.cancel.cancel();
@@ -2208,6 +2325,8 @@ impl App {
             let _ = std::fs::remove_dir_all(d);
         }
         self.runner = None;
+        self.parked = None;
+        arcfs::clear();
         self.storage.shutdown();
     }
 
@@ -2253,7 +2372,8 @@ fn same_text(a: &str, b: &str) -> bool {
 
 fn modal_edit(m: &mut Modal) -> Option<&mut Edit> {
     match m {
-        Modal::Help { filter, .. } => Some(filter),
+        Modal::Help(h) => Some(&mut h.filter),
+        Modal::Frequent(w) => Some(&mut w.edit),
         Modal::Input { edit, .. } | Modal::GoTo { edit, .. } => Some(edit),
         Modal::Compress { name, password, field, .. } => match field {
             0 => Some(name),

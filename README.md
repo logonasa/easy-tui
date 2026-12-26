@@ -18,6 +18,8 @@ A terminal file manager written in Rust: rich previews, several panels, backgrou
 - **Background operations:** copying, moving and archiving with progress, speed and cancelling.
 - **Search:** by file name and, live as you type, inside files.
 - **Storage:** S3 and MinIO, SMB, NFS, SFTP, FTP, WebDAV, Google Drive, OneDrive, Dropbox and more.
+- **Archives as folders:** look inside and copy out single files without extracting everything.
+- **Your own commands** on any keys, and a searchable list of everything on `F1`.
 - **Built-in terminal** that follows the current folder, with text selection by mouse.
 - **Mouse and drag and drop**, also between windows in terminals that support it.
 - **English and Russian** interface, chosen from the system language.
@@ -74,7 +76,7 @@ Icons need a [Nerd Font](https://www.nerdfonts.com) selected in your terminal. W
 
 ## Keys
 
-`F1` shows the full list, including your own changes. After `g` or `s`, a hint lists what can follow. Shortcuts also work with the Russian keyboard layout.
+`F1` lists every command, including your own changes: type a word, even a similar one (“zip” finds “Compress”), and `Enter` runs it. After `g` or `s`, a hint lists what can follow. Shortcuts also work with the Russian keyboard layout.
 
 | Keys | Action |
 |---|---|
@@ -90,11 +92,14 @@ Icons need a [Nerd Font](https://www.nerdfonts.com) selected in your terminal. W
 | `/` `n` `N` | jump to a matching name, next, previous |
 | `g r` | search inside files |
 | `g s` | network and cloud storage |
+| `g f` | frequent folders: type a few letters to go there |
+| `g k` | edit keys and your own commands |
 | `s s` `s c` `s z` `s n` | sort by modification time, creation time, size, name |
 | `g h` `g d` `g c` `g Space` `g g` `G` | home, downloads, configuration, go to a path, top, bottom |
+| `Enter` on an archive | open it as a folder, extract it or open it in another app; `→` opens it right away |
 | `A` `E` | compress, extract |
 | `u` | undo the last move, rename, move to trash or permission change |
-| `i u` `i d` `i c` `i s` `i p` | disk usage, duplicate files, checksums, sync, permissions |
+| `i u` `i d` `i c` `i s` `i p` `i f` | disk usage, duplicate files, checksums, sync, permissions, compare |
 | `` ` ``, `Ctrl+]` or `F12` | built-in terminal, return from it |
 | `J` `K` | scroll the preview, turn PDF pages |
 | `+` `-` | wider or narrower preview; you can also drag its border with the mouse |
@@ -121,10 +126,38 @@ All of them start with `i`. Lists and checkboxes work with the mouse too.
 - **`i c`: SHA-256 checksums** of the selected files. `y` copies them, `s` saves `SHA256SUMS.txt`, and pasting a checksum from a website tells you whether it matches. On a `SHA256SUMS.txt` file the same keys check everything in the list.
 - **`i s`: sync.** Copies files that are missing or older in the next panel. You see the list first; `Enter` starts, `Tab` swaps direction. Nothing is deleted, and files that are newer in the destination are left alone unless you mark them. Files of the same size count as identical if the source is not newer.
 - **`i p`: permissions and owner** (not on Windows). Toggle boxes with Space or the mouse, or type digits: `7` `5` `5`. “And everything inside” does not make ordinary files executable and keeps folders accessible.
+- **`i f`: compare files.** Mark two files with `Space`, or one in each of two panels. A single file from a git repository is compared with the last commit, any other with the file of the same name in another panel. `n` and `N` go to the next and previous change, `a` shows the whole file, `Tab` switches between side by side and one column. The limit is 10 MB per file.
 
 **Undo, `u`,** first shows what will be restored. It remembers the last 50 actions for a month, even after you restart the program: file names are stored in `undo.json`, which only you can read (on Linux in `~/.local/state/easy-tui`, on macOS in `~/Library/Application Support/easy-tui`, on Windows in `%LOCALAPPDATA%\easy-tui`). Permanent deletion (`D`), copying and pastes that replaced existing files cannot be undone.
 
 **Git:** inside a repository the branch is shown next to the path, and files are marked `M` modified, `?` new, `A` added, `U` conflict. Turn it off with `git_status = false`.
+
+### Archives as folders
+
+`Enter` on an archive lets you open it as a folder, extract it or open it in another app; `→` or `l` opens it right away. Inside you can view, filter, sort and copy: `Ctrl+c`, go to an ordinary folder, `Ctrl+v`. Only what you need is extracted. `E` extracts the whole archive, `←` at its top level goes back to the folder.
+
+- Archives inside archives open too, and so do encrypted ones: easy-tui asks for the password and remembers it until you leave the archive.
+- You cannot change an archive from inside. A file opened with `Enter` is a copy, and edits do not reach the archive.
+- Getting a file out of a compressed `.tar.gz` or `.tar.xz` takes longer, because such archives are read from the start.
+- `zip`, `tar` and `tar.gz` need nothing extra; other formats need 7-Zip.
+
+### Your own commands
+
+`g k` opens `keymap.toml` in your editor. In the `[commands]` section, each line is one command:
+
+```toml
+[commands]
+"x d" = "df -Th"
+"x b" = "btop"
+"x w" = { run = "wc -l {}", title = "Count lines" }
+"x e" = { run = "code {}", title = "Open in VS Code", mode = "detach" }
+```
+
+- Commands run in the open folder, and `{}` becomes the selected files. It needs no quotes around it.
+- Output appears in the window at the bottom, and `` ` `` closes it. Programs like `btop` expand to the full screen. `mode = "suspend"` gives the command the whole terminal, `mode = "detach"` starts a separate app.
+- New keys work as soon as you save the file. If there is a mistake, the old keys stay and easy-tui shows where it is.
+- After `x`, a hint lists your commands; `F1` has them too. If a key already has a default action, yours wins.
+- Commands run in PowerShell on Windows and in `sh` everywhere else.
 
 ### Storage
 
@@ -169,6 +202,8 @@ On your own computer this works in any terminal (Linux needs `wl-copy`, `xclip` 
 
 ### Good to know
 
+- **easy-tui starts with the panels from last time,** with the same folders and sorting. `easy-tui folder` or `easy-tui .` opens just that folder and leaves the saved panels alone. Turn it off with `restore_panels = false`.
+- **Frequent folders, `g f`,** are remembered automatically once you stay in a folder for a couple of seconds. The more often and recently you visit, the higher they are. `Delete` removes one from the list. The lists of folders and panels are stored next to `undo.json`, and only you can read them.
 - **Copy text from the preview with the mouse:** hold the button and select, and the text is on the clipboard when you let go. Double-click takes a word, triple-click a line. Line numbers and visual line breaks are left out, tabs are kept. This does not work for images or for PDF pages shown as images. `preview_wrap = false` turns off line wrapping.
 - **Files copied in Explorer, Finder or a Linux file manager** can be pasted with `Ctrl+v` or `p`. If you copied something in easy-tui later, that is pasted instead. On Linux this needs `xclip` or `wl-clipboard`. It does not work over SSH.
 - **On Windows the terminal handles `Ctrl+v` itself,** so `Ctrl+c` and `Ctrl+x` put the paths of the selected files on the system clipboard, and easy-tui recognizes them when you paste. Any other pasted text never runs commands.
@@ -218,7 +253,7 @@ function et {
 Files are created on the first start in `~/.config/easy-tui/` (or `$XDG_CONFIG_HOME`), on Windows in `%APPDATA%\easy-tui\`:
 
 - `config.toml`: general settings; `language` is `"auto"` (same as the system), `"en"` or `"ru"`;
-- `keymap.toml`: keys; conflicts are reported at startup;
+- `keymap.toml`: keys and your own commands (`g k`); conflicts are reported at startup;
 - `theme.toml`: colors and gradients; other palettes go to `themes/<name>.toml`;
 - `open.toml`: what files are opened with;
 - `pins.toml`: pinned folders.

@@ -1,17 +1,21 @@
 mod app;
+mod arc;
 #[cfg(any(target_os = "macos", windows, test))]
 #[allow(dead_code)] // у каждой системы своя часть
 mod bundle;
 #[cfg(any(windows, test))]
 mod burst;
+mod commands;
 #[cfg(unix)]
 mod dnd;
+mod diff;
 mod drag;
 mod edit;
 mod icons;
 mod markdown;
 mod opener;
 mod panel;
+mod places;
 mod preview;
 mod runner;
 mod search;
@@ -401,14 +405,19 @@ fn run(args: Args) -> Result<()> {
     let mut term = ratatui::Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let gate = spawn_input(tx.clone());
-    let mut app = App::new(set, env, tx, rt.handle().clone(), start);
+    // названная папка важнее прошлых панелей и не заменяет их
+    let restore = set.config.restore_panels && args.dir.is_none();
+    let last = if restore { places::last_panels() } else { Default::default() };
+    let mut app = App::new(set, env, tx, rt.handle().clone(), start, last);
+    app.keep_session = restore;
+    rt.spawn_blocking(easy_tui_core::arcfs::sweep);
     #[cfg(windows)]
     if let Some(note) = START_NOTE.lock().unwrap().take() {
         app.say(note);
     }
 
     let result = rt.block_on(main_loop(&mut app, &mut term, &mut rx, &gate));
-    let cwd = app.cwd();
+    let cwd = app.real_cwd();
     app.shutdown();
     drop(guard);
     rt.shutdown_background(); // не ждём чтение зависшего сетевого диска
@@ -538,6 +547,16 @@ fn suspended(s: Suspend, undo: &mut Vec<Step>) -> Result<Option<PathBuf>> {
             }
             Ok(None)
         }
+        Suspend::Shell(v, cwd) => {
+            let t = Instant::now();
+            let st = Command::new(&v[0]).args(&v[1..]).current_dir(cwd).status().with_context(|| v[0].clone())?;
+            if !st.success() || t.elapsed() < Duration::from_secs(2) {
+                let why = if st.success() { String::new() } else { format!("[{st}] ") };
+                println!("{}", trf!("\n{why}Enter — вернуться в easy-tui", "\n{why}Press Enter to return to easy-tui"));
+                let _ = io::stdin().read_line(&mut String::new());
+            }
+            Ok(None)
+        }
         Suspend::Fzf(bin, base) => fzf(&bin, base),
         Suspend::BulkRename(files, mut editor) => {
             let names: Vec<String> = files
@@ -609,6 +628,7 @@ fn fzf(bin: &Path, base: PathBuf) -> Result<Option<PathBuf>> {
 fn check(args: &Args) -> Result<()> {
     println!("easy-tui {}  ({} {})", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
     let set = match config::load(&args.config_dir) {
+        Ok(config::Settings { keymap_error: Some(e), .. }) => bail!("{}", trf!("конфигурация: {e}", "configuration: {e}")),
         Ok(s) => {
             println!("{}", trf!("Конфигурация: {} — в порядке", "Configuration: {} is OK", args.config_dir.display()));
             s
@@ -620,6 +640,9 @@ fn check(args: &Args) -> Result<()> {
         Some(p) => println!("  ✓ {name:<18} {}", p.display()),
         None => println!("{}", trf!("  ✗ {name:<18} нет — {why}", "  ✗ {name:<18} missing: {why}")),
     };
+    for y in &set.keymap.yielded {
+        println!("{}", trf!("  клавиша занята вами: {y}", "  key taken by you: {y}"));
+    }
     println!("{}", tr!("\nУтилиты:", "\nTools:"));
     let ed = opener::editor(&set.open);
     show(tr!("редактор", "editor"), ed.map(|v| v[0].clone().into()), tr!("текстовые файлы не откроются", "text files will not open"));

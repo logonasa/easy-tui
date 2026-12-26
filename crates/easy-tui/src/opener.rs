@@ -35,7 +35,7 @@ pub fn libreoffice(cfg: &Config) -> Option<PathBuf> {
     })
 }
 
-fn system(path: &str) -> Launch {
+pub fn system(path: &str) -> Launch {
     if cfg!(windows) {
         // explorer получает путь одним аргументом; `cmd /c start` разобрал бы в нём & и %
         return Launch::Run(RunMode::Detach, vec!["explorer".into(), path.into()]);

@@ -129,6 +129,9 @@ pub fn has_ext(name: &str, list: &[&str]) -> bool {
 }
 
 pub fn read_dir(dir: &Path, cancel: &CancellationToken) -> io::Result<Vec<Entry>> {
+    if let Some(r) = crate::arcfs::read_dir(dir, cancel) {
+        return r;
+    }
     let mut out = Vec::new();
     for (i, e) in fs::read_dir(dir)?.enumerate() {
         if i % 256 == 0 && cancel.is_cancelled() {

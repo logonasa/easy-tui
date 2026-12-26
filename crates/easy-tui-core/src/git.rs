@@ -80,6 +80,16 @@ pub fn status(bin: &Path, dir: &Path, cancel: &CancellationToken) -> Option<Stat
     Some(parse(&String::from_utf8_lossy(&out), dir.strip_prefix(&root).ok()?))
 }
 
+/// Содержимое файла в последнем коммите. `None` — там его нет.
+/// `cat-file` отдаёт сохранённое как есть, без фильтров и программ сравнения из настроек репозитория.
+pub fn committed(bin: &Path, file: &Path, limit: u64, cancel: &CancellationToken) -> Option<Vec<u8>> {
+    let dir = file.parent()?;
+    root(dir)?;
+    let name = format!("HEAD:./{}", file.file_name()?.to_str()?);
+    let v = proc::output(git(bin, dir).args(["cat-file", "blob", &name]), cancel, Duration::from_secs(10), limit + 1).ok()?;
+    (v.len() as u64 <= limit).then_some(v)
+}
+
 fn rank(c: char) -> u8 {
     match c {
         'U' => 5,
@@ -195,6 +205,9 @@ mod tests {
         let s = status(&bin, &repo, &CancellationToken::new()).unwrap();
         assert!(!trap.exists(), "выполнилась команда из настроек репозитория");
         assert_eq!((s.branch.as_str(), s.mark("a"), s.mark("b"), s.mark(".gitattributes")), ("main", Some('M'), None, Some('?')));
+        let old = |n: &str| committed(&bin, &repo.join(n), 100, &CancellationToken::new());
+        assert_eq!((old("a").as_deref(), old(".gitattributes")), (Some(&b"one"[..]), None));
+        assert!(!trap.exists() && committed(&bin, &repo.join("a"), 2, &CancellationToken::new()).is_none());
         assert!(status(&bin, &repo.join(".git"), &CancellationToken::new()).is_none());
     }
 }

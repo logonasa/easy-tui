@@ -95,11 +95,14 @@ impl App {
         let inside = |r: Rect| at.y > r.y && at.y + 1 < r.bottom();
         if let Some((i, r)) = a.panels.iter().find(|(_, r)| r.contains(at)) {
             let p = &self.panels[*i];
-            if inside(*r) {
+            if inside(*r) && !easy_tui_core::arcfs::holds(&p.path) {
                 let e = p.view.get(p.offset + (at.y - r.y - 1) as usize).map(|x| &p.entries[*x]);
                 if let Some(e) = e.filter(|e| e.is_dir && allowed(items, &e.path)) {
                     return Some(Target { place: Place::Dir(e.path.clone()), rect: line(*r), fill: true });
                 }
+            }
+            if easy_tui_core::arcfs::holds(&p.path) {
+                return None; // в архив положить нельзя
             }
             return allowed(items, &p.path).then(|| Target { place: Place::Dir(p.path.clone()), rect: *r, fill: false });
         }
@@ -143,7 +146,8 @@ impl App {
                 self.drag_to(at);
                 // над каталогом скорость не в счёт: скорее всего, бросают именно в него
                 let guess = !self.drag.as_ref().and_then(|d| d.target.as_ref()).is_some_and(|t| t.fill);
-                let out = self.dnd_ready && leaving(from, at, self.areas.screen, guess);
+                let inside = self.drag.as_ref().is_some_and(|d| d.items.iter().any(|p| easy_tui_core::arcfs::is_inside(p)));
+                let out = self.dnd_ready && !inside && leaving(from, at, self.areas.screen, guess);
                 if out {
                     self.send_outside();
                 }
@@ -350,7 +354,11 @@ impl App {
 
     /// Свои файлы отпущены над окном.
     fn drop_own(&mut self, d: Drag, copy: bool) {
+        // из архива файлы только копируются
+        let inside = d.items.iter().any(|p| easy_tui_core::arcfs::is_inside(p));
+        let copy = copy || inside;
         match d.target.map(|t| t.place) {
+            Some(Place::Terminal) if inside => self.say(tr!("терминал не видит файлов внутри архива: сначала скопируйте их", "the terminal cannot see files inside an archive: copy them out first")),
             Some(Place::Terminal) => self.type_paths(&d.items),
             Some(Place::Dir(dest)) => {
                 let how = if copy { "copy" } else { self.set.config.drop_action.as_str() };
@@ -395,9 +403,29 @@ impl App {
         if matches!(self.modal, Some(Modal::Tool(_))) {
             return self.tool_mouse(k, at);
         }
+        match &self.modal {
+            Some(Modal::Help(_)) => return self.help_mouse(k, at),
+            Some(Modal::Frequent(_)) => return self.frequent_mouse(k, at),
+            Some(Modal::Diff(_)) => return self.diff_mouse(k),
+            _ => {}
+        }
         let r = self.areas.menu;
-        let Some(Modal::Drop { sel, .. }) = &mut self.modal else { return };
         let hit = r.contains(at).then(|| (at.y - r.y) as usize).filter(|i| *i < DROP_CHOICES.len());
+        if let Some(Modal::Archive { sel, path }) = &mut self.modal {
+            match (k, hit) {
+                (MouseEventKind::Moved, Some(i)) => *sel = i,
+                (MouseEventKind::Down(MouseButton::Left), hit) => {
+                    let path = path.clone();
+                    self.modal = None;
+                    if let Some(i) = hit {
+                        self.choose_archive(path, i);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        let Some(Modal::Drop { sel, .. }) = &mut self.modal else { return };
         match (k, hit) {
             (MouseEventKind::Moved, Some(i)) => *sel = i,
             (MouseEventKind::Down(MouseButton::Left), hit) => {

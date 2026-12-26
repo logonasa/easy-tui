@@ -15,6 +15,7 @@ dirs_first = true            # каталоги всегда выше файло
 sort = "name"                # name | mtime | ctime | size
 sort_repeat_inverts = true   # повтор "s s" меняет порядок на обратный
 
+restore_panels = true        # начинать с панелей прошлого запуска; easy-tui ПАПКА открывает только её
 focus_new_panel = true       # t сразу переходит в новую панель
 min_panel_width = 32
 max_columns = 3              # файловых панелей в ряд

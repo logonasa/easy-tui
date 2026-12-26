@@ -77,10 +77,12 @@ checksums          = ["i c"]  # SHA-256 checksums
 sync_panels        = ["i s"]  # Copy new files to the other panel
 duplicates         = ["i d"]  # Find duplicate files
 permissions        = ["i p"]  # Permissions and owner
+diff               = ["i f"]  # Compare two files, or a file with git
 
 # Go to
 go_home            = ["g h"]  # Home folder
 go_downloads       = ["g d"]  # Downloads folder
+go_frequent        = ["g f"]  # Frequent folders
 go_storage         = ["g s"]  # Storage: S3, SMB, NFS, SFTP, clouds
 go_config          = ["g c"]  # Configuration folder
 go_to              = ["g space"]  # Go to a path
@@ -90,5 +92,18 @@ follow_link        = ["g l"]  # Follow symlink
 pin                = ["m"]  # Pin or unpin folder
 toggle_hidden      = ["."]  # Hidden files
 refresh            = ["f5"]  # Refresh folder
-help               = ["f1"]  # This help
+edit_keys          = ["g k"]  # Edit keys and your own commands
+help               = ["f1"]  # All commands and keys
 quit               = ["q"]  # Quit
+
+# Your own commands: "keys" = "command". They run in the open folder; {} becomes the selected files.
+# Remove the # at the start of a line to turn an example on. A label for F1: { run = "...", title = "..." }.
+# mode = "terminal" runs in the pane below (default), "suspend" replaces easy-tui, "detach" is a separate app.
+[commands]
+# "x d" = "df -Th"
+# "x i" = "df -i"
+# "x u" = "du -sh ."
+# "x b" = "btop"
+# "x c" = { run = "docker compose up -d", title = "Start containers" }
+# "x w" = { run = "wc -l {}", title = "Count lines in files" }
+# "x e" = { run = "code {}", title = "Open in VS Code", mode = "detach" }

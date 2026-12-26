@@ -1,5 +1,6 @@
 # Builds the packages for every system. A tag such as v0.3.0 also creates a DRAFT release:
 # nobody sees it until it is published by hand on the releases page.
+# Its text comes from .github/release-notes.md: update both languages there before tagging.
 name: release
 on:
   push:
@@ -30,6 +31,11 @@ jobs:
       - name: The tag must match the version in Cargo.toml
         if: github.ref_type == 'tag'
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - name: The release notes must be about this version, in both languages
+        if: github.ref_type == 'tag'
+        run: |
+          grep -qxF "## What's new in ${GITHUB_REF_NAME#v}" .github/release-notes.md
+          grep -qxF "## Что нового в ${GITHUB_REF_NAME#v}" .github/release-notes.md
       - name: Build tools
         if: runner.os == 'Linux'
         run: |
@@ -50,6 +56,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with: { path: dist, merge-multiple: true }
       - env:
@@ -61,7 +68,7 @@ jobs:
           case $(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null || echo none) in
             none)
               gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
-                --title "easy-tui ${GITHUB_REF_NAME#v}" --generate-notes easy-tui-* SHA256SUMS.txt ;;
+                --title "easy-tui ${GITHUB_REF_NAME#v}" --notes-file ../.github/release-notes.md easy-tui-* SHA256SUMS.txt ;;
             true) gh release upload "$GITHUB_REF_NAME" --clobber easy-tui-* SHA256SUMS.txt ;;
             *) echo "$GITHUB_REF_NAME is already published, its files are left alone" >&2; exit 1 ;;
           esac

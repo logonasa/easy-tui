@@ -7,7 +7,7 @@ section: utils
 priority: optional
 maintainer: easy-tui <easy-tui@noreply.invalid>
 description: |
-  Terminal file manager with previews
+  Terminal file manager with previews.
   Panels, previews, background operations, archives, search by name and
   contents, network and cloud storage. English and Russian interface.
 homepage: https://github.com/logonasa/easy-tui
@@ -25,6 +25,10 @@ contents:
   - src: LICENSE
     dst: /usr/share/doc/easy-tui/LICENSE
     file_info: { mode: 0644 }
+  - src: LICENSE
+    dst: /usr/share/licenses/easy-tui/LICENSE
+    packager: archlinux
+    file_info: { mode: 0644 }
   - src: packaging/linux/easy-tui.desktop
     dst: /usr/share/applications/easy-tui.desktop
     file_info: { mode: 0644 }
@@ -37,3 +41,11 @@ overrides:
     recommends: [fzf, 7zip, poppler-utils, ffmpeg, rclone, fuse3]
   rpm:
     recommends: [fzf, 7zip, poppler-utils, ffmpeg-free, rclone, fuse3]
+  archlinux:
+    suggests:
+      - "fzf: search by name"
+      - "7zip: archives"
+      - "poppler: PDF previews"
+      - "ffmpeg: video previews"
+      - "rclone: network and cloud storage"
+      - "fuse3: network and cloud storage"

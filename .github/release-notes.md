@@ -16,6 +16,7 @@ A terminal file manager with previews, panels and background operations. English
 | macOS 13+, Intel | `x86_64.dmg` |
 | Debian, Ubuntu | `.deb` |
 | Fedora, RHEL, openSUSE | `.rpm` |
+| Arch, Manjaro, EndeavourOS | `.pkg.tar.zst` |
 | Alpine | `.apk` (not for Android) |
 | FreeBSD 14 and 15 | `.pkg` |
 

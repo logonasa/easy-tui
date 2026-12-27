@@ -37,6 +37,7 @@ Packages are on the [releases page](https://github.com/logonasa/easy-tui/release
 | macOS 13+ | `…-arm64.dmg` (Apple silicon), `…-x86_64.dmg` (Intel) | drag to Applications, then run the command below; tools are included |
 | Debian, Ubuntu | `…-linux-….deb` | `sudo apt install ./file.deb` |
 | Fedora, RHEL, openSUSE | `…-linux-….rpm` | `sudo dnf install ./file.rpm`; openSUSE: `sudo zypper install --allow-unsigned-rpm ./file.rpm` |
+| Arch, Manjaro, EndeavourOS | `…-linux-….pkg.tar.zst` | `sudo pacman -U ./file.pkg.tar.zst`, then `sudo pacman -S --needed fzf 7zip poppler ffmpeg rclone fuse3` |
 | Alpine Linux | `…-linux-….apk` | `apk add --allow-untrusted ./file.apk`, then `apk add fzf 7zip poppler-utils ffmpeg rclone fuse3` |
 | FreeBSD 14 and 15 | `…-freebsd-amd64.pkg` | `pkg add ./file.pkg`, then `pkg install fzf 7-zip poppler-utils ffmpeg rclone` |
 

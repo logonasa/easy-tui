@@ -1,6 +1,6 @@
 #!/bin/bash
 # Собирает на Linux x86_64 пакеты в dist/:
-#   linux    .deb, .rpm, .apk для x86_64 и aarch64
+#   linux    .deb, .rpm, .apk, .pkg.tar.zst (Arch) для x86_64 и aarch64
 #   windows  установщик со всеми утилитами и отдельный easy-tui.exe
 #   freebsd  .pkg для FreeBSD 14 и новее (amd64)
 #
@@ -57,9 +57,9 @@ linux() {
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld compile "$triple"
     mkdir -p "$STAGE"
     cp "target/$triple/release/easy-tui" "$STAGE/easy-tui"
-    for format in deb rpm apk; do
-      "$CACHE/nfpm" package -f packaging/linux/nfpm.yaml -p "$format" \
-        -t "dist/easy-tui-$VERSION-linux-${pair#*:}.$format"
+    for format in deb:deb rpm:rpm apk:apk archlinux:pkg.tar.zst; do
+      "$CACHE/nfpm" package -f packaging/linux/nfpm.yaml -p "${format%%:*}" \
+        -t "dist/easy-tui-$VERSION-linux-${pair#*:}.${format#*:}"
     done
   done
 }

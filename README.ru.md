@@ -44,6 +44,7 @@ cargo build --release --target x86_64-unknown-linux-musl
 | Windows, без установки | `…-windows-x86_64.exe` | просто запустить; утилиты ставятся отдельно |
 | Debian, Ubuntu | `…-linux-….deb` | `sudo apt install ./файл.deb` |
 | Fedora, RHEL, openSUSE | `…-linux-….rpm` | `sudo dnf install ./файл.rpm`, в openSUSE `sudo zypper install --allow-unsigned-rpm ./файл.rpm` |
+| Arch, Manjaro, EndeavourOS | `…-linux-….pkg.tar.zst` | `sudo pacman -U ./файл.pkg.tar.zst`, затем `sudo pacman -S --needed fzf 7zip poppler ffmpeg rclone fuse3` |
 | Alpine | `…-linux-….apk` | `apk add --allow-untrusted ./файл.apk`, затем `apk add fzf 7zip poppler-utils ffmpeg rclone fuse3` |
 | FreeBSD 14 и 15 | `…-freebsd-amd64.pkg` | `pkg add ./файл.pkg`, затем `pkg install fzf 7-zip poppler-utils ffmpeg rclone` |
 

@@ -27,6 +27,19 @@ For Linux and FreeBSD, `x86_64` and `amd64` mean Intel/AMD, `aarch64` means ARM.
 - The packages are not signed. Checksums are in `SHA256SUMS.txt`.
 - `third-party-sources.tar` holds the source code of the bundled tools. You don't need it to run easy-tui.
 
+### Installing on Arch Linux, Manjaro, EndeavourOS
+
+Download the file for your processor: `x86_64` for Intel/AMD, `aarch64` for ARM. In the folder with the file, run:
+
+```bash
+sudo pacman -U ./easy-tui-*-linux-x86_64.pkg.tar.zst
+sudo pacman -S --needed fzf 7zip poppler ffmpeg rclone fuse3
+```
+
+The second command installs the tools for search, archives, PDF and video previews, and network and cloud storage. easy-tui starts without them, but those features won't work.
+
+To start: `easy-tui`. To update: download the new file and repeat the first command. To remove: `sudo pacman -R easy-tui`.
+
 ---
 
 ## Что нового в 0.7.0
@@ -35,5 +48,18 @@ For Linux and FreeBSD, `x86_64` and `amd64` mean Intel/AMD, `aarch64` means ARM.
 - **Безопасное извлечение (`F2`).** Программа спросит подтверждение и предупредит, если на том же устройстве есть другие разделы. Если диск занят, на Linux и macOS видно, какой программой.
 - **Видно, что застряло при выгрузке.** Если файл не загружается в хранилище, имя хранилища краснеет, а программа подсказывает, какой это файл и что делать.
 - **В корень S3 больше нельзя вставить файл:** там бывают только бакеты, и файл вечно висел бы в очереди.
+
+### Установка на Arch Linux, Manjaro, EndeavourOS
+
+Скачайте файл для своего процессора: `x86_64` — Intel/AMD, `aarch64` — ARM. В папке с файлом выполните:
+
+```bash
+sudo pacman -U ./easy-tui-*-linux-x86_64.pkg.tar.zst
+sudo pacman -S --needed fzf 7zip poppler ffmpeg rclone fuse3
+```
+
+Вторая команда ставит утилиты для поиска, архивов, превью PDF и видео, сетевых и облачных хранилищ. Без них программа запустится, но эти возможности работать не будут.
+
+Запуск: `easy-tui`. Обновление: скачайте новый файл и повторите первую команду. Удаление: `sudo pacman -R easy-tui`.
 
 **Windows:** для картинок нужен Windows Terminal 1.22 или новее. **macOS:** после установки один раз выполните команду `xattr` из списка выше.

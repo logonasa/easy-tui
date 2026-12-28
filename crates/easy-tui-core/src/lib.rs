@@ -1,7 +1,9 @@
 //! Ядро easy-tui: всё, что не зависит от терминала и проверяется тестами.
 pub mod archive;
 pub mod arcfs;
+pub mod clash;
 pub mod config;
+pub mod dsstore;
 pub mod dupes;
 pub mod eject;
 pub mod entry;
@@ -24,6 +26,7 @@ pub mod state;
 pub mod sums;
 pub mod sync;
 pub mod tasks;
+pub mod trashcan;
 pub mod undo;
 pub mod usage;
 

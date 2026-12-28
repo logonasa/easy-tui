@@ -1,8 +1,9 @@
 //! Планировщик фоновых операций: очередь и фиксированное число рабочих потоков.
 use crate::archive::{self, Compress, Extract};
 use crate::fsops::{self, Conflict, Ctx, Progress};
+use crate::clash::Plan;
 use crate::undo::{self, Step};
-use crate::{arcfs, tr, CancellationToken};
+use crate::{arcfs, tr, trashcan, CancellationToken};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
@@ -10,12 +11,17 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub enum Job {
-    Paste { items: Vec<PathBuf>, dest: PathBuf, cut: bool, policy: Conflict },
+    /// `plan` — решения о занятых именах; без него действует `policy`.
+    Paste { items: Vec<PathBuf>, dest: PathBuf, cut: bool, policy: Conflict, plan: Option<Plan> },
     Trash(Vec<PathBuf>),
     Delete(Vec<PathBuf>),
     Compress(Compress),
     Extract(Extract),
     Undo(Vec<Step>),
+    /// Вернуть из корзины; `None` — на прежнее место.
+    Restore(Vec<PathBuf>, Option<PathBuf>),
+    /// Удалить из корзины навсегда.
+    Purge(Vec<PathBuf>),
     /// Пары «откуда, куда», копируются с заменой.
     Sync(Vec<(PathBuf, PathBuf)>),
     #[cfg(unix)]
@@ -31,6 +37,7 @@ pub enum Kind {
     Compress,
     Extract,
     Undo,
+    Restore,
     #[cfg(unix)]
     Perms,
 }
@@ -130,6 +137,11 @@ fn title(items: &[PathBuf]) -> String {
     }
 }
 
+/// Имена в корзине отличаются от прежних.
+fn trash_title(v: &[PathBuf]) -> String {
+    title(&v.iter().map(|p| trashcan::item(p).map_or_else(|| p.clone(), |i| i.name.into())).collect::<Vec<_>>())
+}
+
 impl Manager {
     /// `notify` вызывается из рабочего потока, когда задача началась и когда закончилась.
     pub fn new(opts: Options, notify: impl Fn(Arc<Task>) + Send + Sync + 'static) -> Self {
@@ -182,6 +194,8 @@ impl Manager {
                 (Kind::Extract, title(std::slice::from_ref(&x.archive)))
             }
             Job::Undo(v) => (Kind::Undo, undo::title(v).into()),
+            Job::Restore(v, _) => (Kind::Restore, trash_title(v)),
+            Job::Purge(v) => (Kind::Delete, trash_title(v)),
             #[cfg(unix)]
             Job::Perms(c) => (Kind::Perms, title(&c.items)),
             Job::Sync(v) => (Kind::Copy, title(&v.iter().map(|p| p.0.clone()).collect::<Vec<_>>())),
@@ -223,7 +237,7 @@ impl Manager {
 }
 
 fn run(job: Job, task: &Task, o: &Options) -> Result<Vec<PathBuf>> {
-    let ctx = Ctx { cancel: &task.cancel, progress: &task.progress, verify_content: o.verify_content, undo: &task.undo };
+    let ctx = Ctx { cancel: &task.cancel, progress: &task.progress, verify_content: o.verify_content, undo: &task.undo, plan: None };
     if task.cancel.is_cancelled() {
         anyhow::bail!(fsops::CANCELLED);
     }
@@ -234,8 +248,16 @@ fn run(job: Job, task: &Task, o: &Options) -> Result<Vec<PathBuf>> {
         Job::Paste { items, dest, .. } if crate::storage::refuses_files(&dest).is_some() && !items.iter().all(|p| p.is_dir() || arcfs::stat(p).is_some_and(|s| s.is_dir)) => {
             Err(anyhow::anyhow!(crate::storage::refuses_files(&dest).unwrap_or_default()))
         }
-        Job::Paste { items, dest, policy, .. } if items.iter().any(|p| arcfs::is_inside(p)) => arcfs::copy_out(&items, &dest, policy, &ctx),
-        Job::Paste { items, dest, cut, policy } => fsops::paste(&items, &dest, cut, policy, &ctx),
+        Job::Paste { items, dest, cut, policy, plan } => {
+            let ctx = Ctx { plan: plan.as_ref(), ..ctx };
+            if items.iter().any(|p| arcfs::is_inside(p)) {
+                arcfs::copy_out(&items, &dest, policy, &ctx)
+            } else {
+                fsops::paste(&items, &dest, cut, policy, &ctx)
+            }
+        }
+        Job::Restore(v, to) => trashcan::restore(&v, to.as_deref(), &ctx),
+        Job::Purge(v) => trashcan::purge(&v, &ctx).map(|_| vec![]),
         Job::Trash(v) => fsops::trash(&v, &ctx).map(|_| vec![]),
         Job::Delete(v) => fsops::delete(&v, &ctx).map(|_| vec![]),
         Job::Compress(c) => archive::compress(seven()?, &c, &ctx).map(|p| vec![p]),

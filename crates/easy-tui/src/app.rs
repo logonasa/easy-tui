@@ -11,12 +11,16 @@ use crate::opener::{self, Launch};
 use crate::panel::Panel;
 use crate::preview::{self, Env, Preview};
 use crate::runner::{default_shell, Runner};
+use crate::editor::{Editor, Saved};
+use crate::live::{self, Live};
+use crate::paste::{Pending, Source};
 use crate::sysclip::{self, Files};
 use crate::textsel::TextSel;
 use crate::theme::Palette;
 use crate::tools::{self, Tool};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use easy_tui_core::arcfs;
+use easy_tui_core::clash::Clash;
+use easy_tui_core::{arcfs, trashcan};
 use easy_tui_core::archive::{self, Compress, Extract, ExtractTo};
 use easy_tui_core::config::{RunMode, Settings};
 use easy_tui_core::entry::{self, Entry, Sort, SortBy};
@@ -87,6 +91,17 @@ pub enum Msg {
     Git(u64, PathBuf, Option<git::Status>, Duration),
     /// Метка системного буфера в момент копирования в easy-tui.
     Stamp(u64, String),
+    /// Что нашлось на месте вставляемых файлов.
+    Clashes(Pending, Result<Vec<Clash>, String>),
+    /// Файл прочитан для правки; чем закончилось сохранение.
+    Edit(Result<Box<Editor>, String>),
+    Saved(PathBuf, Saved),
+    /// Журнал вырос: новый размер и число новых строк.
+    Grown(PathBuf, u64, usize),
+    /// Корзина перечитана перед возвратом файлов, о которых не было известно, откуда они.
+    Origins(Vec<PathBuf>),
+    /// Сколько объектов в корзине.
+    Trash(Option<usize>),
     /// Ответ системного буфера на вставку: что в нём, куда и как вставлять, присланный терминалом текст.
     System(Option<Files>, PathBuf, Conflict, Option<String>),
     AskReceive(Vec<String>, std::sync::mpsc::Sender<bool>),
@@ -115,6 +130,7 @@ pub enum Section {
     Standard,
     Pinned,
     Disks,
+    Trash,
 }
 
 pub struct Clip {
@@ -125,7 +141,7 @@ pub struct Clip {
     text: String,
     /// Файлы, которые лежали в системном буфере ещё до этого копирования.
     stamp: Option<String>,
-    gen: u64,
+    pub gen: u64,
 }
 
 pub enum Purpose {
@@ -133,6 +149,8 @@ pub enum Purpose {
     Rename(PathBuf),
     Filter,
     Search(usize),
+    /// В какую папку вернуть из корзины.
+    RestoreTo(Vec<PathBuf>),
     /// `open` — архив уже открыт, но файлы в нём зашифрованы.
     ArchivePassword { path: PathBuf, open: bool },
 }
@@ -140,6 +158,8 @@ pub enum Purpose {
 pub enum Yes {
     Delete(Vec<PathBuf>),
     Trash(Vec<PathBuf>),
+    /// Убрать из корзины навсегда.
+    Purge(Vec<PathBuf>),
     Quit,
     Undo,
     /// Забыть подключение к хранилищу: имя и признак NFS.
@@ -281,6 +301,10 @@ pub struct App {
     pub preview_sel: TextSel,
     /// Мышью тянут границу превью.
     pub resizing: bool,
+    /// Показать конец, когда превью будет готово.
+    to_end: bool,
+    /// Пока готовится новое превью журнала, на экране остаётся прежнее.
+    pub preview_kept: bool,
     /// Какую строку содержимого вернуть наверх, когда превью пересчитается под новую ширину.
     keep_line: Option<u32>,
     /// Найденная строка: файл, номер, прокручено ли к ней превью.
@@ -290,7 +314,7 @@ pub struct App {
     preview_cancel: CancellationToken,
     pub cache: Vec<(preview::Key, Arc<Preview>)>,
     dir_sizes: HashMap<PathBuf, (Option<SystemTime>, u64)>,
-    history: Vec<PathBuf>,
+    pub history: Vec<PathBuf>,
     undo: Journal,
     /// Идущие отмены: номер операции и число прежних неудач.
     undoing: Vec<(u64, u8)>,
@@ -324,6 +348,13 @@ pub struct App {
     pub staging: Vec<(u64, PathBuf)>,
     pub quit: bool,
     pub anim: usize,
+    pub editor: Option<Box<Editor>>,
+    /// Текст, скопированный в редакторе.
+    pub yank: String,
+    pub live: Live,
+    /// Вставка сверяет имена.
+    pub checking: Option<CancellationToken>,
+    pub trash_count: Option<usize>,
     /// Архив сейчас читается.
     pub mounting: Option<CancellationToken>,
     /// Папка активной панели и сколько секунд в ней стоят.
@@ -362,6 +393,9 @@ pub fn to_key(k: &KeyEvent) -> Option<Key> {
 }
 
 fn mtime(p: &Path) -> Option<SystemTime> {
+    if trashcan::is_root(p) {
+        return trashcan::changed();
+    }
     let arc = arcfs::outer(p);
     let p = arc.as_deref().unwrap_or(p);
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
@@ -441,6 +475,8 @@ impl App {
             preview_big: false,
             preview_sel: TextSel::default(),
             resizing: false,
+            to_end: false,
+            preview_kept: false,
             keep_line: None,
             reveal: None,
             last_grep: String::new(),
@@ -472,6 +508,11 @@ impl App {
             staging: vec![],
             quit: false,
             anim: 0,
+            editor: None,
+            yank: String::new(),
+            live: Live::default(),
+            checking: None,
+            trash_count: None,
             mounting: None,
             stay: Default::default(),
             keep_session: false,
@@ -559,7 +600,7 @@ impl App {
         self.load(self.active, path, focus);
     }
 
-    fn reload_all(&mut self) {
+    pub fn reload_all(&mut self) {
         for i in 0..self.panels.len() {
             let (p, f) = (self.panels[i].path.clone(), self.panels[i].focus.clone());
             if !self.panels[i].loading {
@@ -585,6 +626,7 @@ impl App {
                 return;
             }
         };
+        self.trash_order(i, &path, &mut v);
         // в архиве размеры папок известны сразу
         let inside = arcfs::holds(&path);
         for e in v.iter_mut().filter(|e| e.is_dir && !inside) {
@@ -596,7 +638,7 @@ impl App {
         }
         p.set_entries(path.clone(), v);
         p.dir_mtime = t;
-        if !inside && self.history.last() != Some(&path) {
+        if !inside && !trashcan::holds(&path) && self.history.last() != Some(&path) {
             self.history.retain(|h| *h != path);
             self.history.push(path);
         }
@@ -615,7 +657,7 @@ impl App {
             }
             c.cancel();
         }
-        if storage::is_remote(&p.path) || p.git_next > Instant::now() || arcfs::holds(&p.path) {
+        if storage::is_remote(&p.path) || p.git_next > Instant::now() || arcfs::holds(&p.path) || trashcan::holds(&p.path) {
             return;
         }
         let (id, path, cancel) = (p.id, p.path.clone(), CancellationToken::new());
@@ -666,6 +708,7 @@ impl App {
         self.drop_archives();
         if disks {
             self.save_session(false);
+            self.count_trash();
         }
         if std::mem::replace(&mut self.polling, true) {
             return; // прошлый опрос ещё идёт, например завис сетевой диск
@@ -726,6 +769,7 @@ impl App {
             Focus::Sidebar => self.side_items().get(self.side).map(|(_, p)| (p.path.clone(), None)),
             _ => self.panel().current().map(|e| (e.path.clone(), e.mtime)),
         };
+        let bytes = self.panel().current().and_then(|e| e.size).unwrap_or(0);
         let Some((path, t)) = e else {
             self.preview = None;
             self.preview_key = None;
@@ -734,13 +778,23 @@ impl App {
         if self.page.0 != path {
             self.page = (path.clone(), 0);
         }
-        let key = preview::Key { path, mtime: t, size, page: self.page.1 };
+        // к найденной строке ведёт обычное превью: в конце журнала её может не быть
+        let found = self.reveal.as_ref().is_some_and(|r| r.0 == path);
+        let live = (self.focus != Focus::Sidebar && !found && live::can_follow(&path)).then(|| self.watch_log(&path, bytes));
+        let t = t.filter(|_| live.is_none());
+        let key = preview::Key { path, mtime: t, size, page: self.page.1, live };
         if self.preview_key.as_ref() == Some(&key) {
             return;
         }
-        if self.preview_key.as_ref().is_none_or(|k| k.path != key.path || k.page != key.page) {
+        let same = self.preview_key.as_ref().is_some_and(|k| k.path == key.path && k.page == key.page && k.live.is_some() == key.live.is_some());
+        self.preview_kept = same && key.live.is_some();
+        if key.live.is_some() && (!same || self.follows()) {
+            self.keep_line = None;
+            self.to_end = true;
+        } else if !same {
             self.preview_scroll = 0;
             self.keep_line = None;
+            self.to_end = false;
         } else if self.keep_line.is_none() {
             self.keep_line = self.preview.as_ref().and_then(|p| p.rows.get(self.preview_scroll)).map(|r| r.line);
         }
@@ -751,6 +805,7 @@ impl App {
         if let Some(i) = self.cache.iter().position(|c| c.0 == key) {
             let c = self.cache.remove(i);
             self.show_preview(c.1.clone());
+            self.poll_log();
             self.cache.push(c);
             return;
         }
@@ -778,6 +833,10 @@ impl App {
         }
         let p = Arc::new(r.unwrap_or_else(|e| Preview::message(&e)));
         self.show_preview(p.clone());
+        if key.live.is_some() {
+            // прежние состояния растущего журнала больше не нужны
+            self.cache.retain(|c| c.0.path != key.path);
+        }
         self.cache.push((key, p));
         let cap = self.set.config.preview_cache_mb << 20;
         while self.cache.len() > 1 && self.cache.iter().map(|c| c.1.cost).sum::<usize>() > cap {
@@ -790,11 +849,14 @@ impl App {
         if let Some(n) = self.keep_line.take() {
             self.preview_scroll = p.span(n).start.min(p.lines.len().saturating_sub(self.preview_rows()));
         }
+        if std::mem::take(&mut self.to_end) {
+            self.preview_scroll = p.lines.len().saturating_sub(self.preview_rows());
+        }
         self.preview = Some(p);
     }
 
     /// Сколько строк превью помещается в окно.
-    fn preview_rows(&self) -> usize {
+    pub fn preview_rows(&self) -> usize {
         self.areas.preview.height.saturating_sub(2) as usize
     }
 
@@ -803,6 +865,9 @@ impl App {
         let Some(p) = self.preview.clone() else { return };
         let max = p.lines.len().saturating_sub(self.preview_rows());
         let to = self.preview_scroll.saturating_add_signed(by).min(max);
+        if to == max {
+            self.poll_log();
+        }
         if to != self.preview_scroll {
             self.preview_scroll = to;
         } else if let Some(n) = p.pages {
@@ -850,7 +915,7 @@ impl App {
                 self.preview_big = false;
                 return false;
             }
-            Action::PreviewUp | Action::PreviewDown | Action::Help | Action::Refresh => return false,
+            Action::PreviewUp | Action::PreviewDown | Action::Help | Action::Refresh | Action::Edit => return false,
             _ => self.say(tr!("сначала закрой превью: Esc", "close the preview first: Esc")),
         }
         true
@@ -903,6 +968,12 @@ impl App {
                     c.stamp = Some(s);
                 }
             }
+            Msg::Clashes(p, r) => self.on_clashes(p, r),
+            Msg::Edit(r) => self.on_editor(r),
+            Msg::Saved(p, r) => self.on_saved(p, r),
+            Msg::Grown(p, size, n) => self.on_grown(p, size, n),
+            Msg::Origins(v) => self.on_origins(v),
+            Msg::Trash(n) => self.on_trash(n),
             Msg::System(f, dest, policy, text) => self.on_system(f, dest, policy, text),
             Msg::Git(id, path, s, took) => {
                 if let Some(p) = self.panels.iter_mut().find(|p| p.id == id && p.git_busy.as_ref().is_some_and(|b| b.0 == path)) {
@@ -1013,6 +1084,14 @@ impl App {
             if t.kind == Kind::Undo && t.status() == Status::Done {
                 self.say(tr!("отменено", "undone"));
             }
+            if t.kind == Kind::Restore && t.status() == Status::Done {
+                self.say(tr!("возвращено из корзины", "restored from the trash"));
+            }
+            let kept = t.progress.kept.load(Ordering::Relaxed);
+            if kept > 0 && t.status() == Status::Done {
+                self.say(trf!("готово, пропущено: {kept}", "done, skipped: {kept}"));
+            }
+            self.count_trash();
             if let Some(i) = self.staging.iter().position(|s| s.0 == t.id) {
                 let dir = self.staging.remove(i).1;
                 self.bg(move |_| {
@@ -1065,6 +1144,8 @@ impl App {
     fn on_paste(&mut self, s: &str) {
         if matches!(self.modal, Some(Modal::Tool(_))) {
             self.tool_paste(s);
+        } else if let Some(e) = self.editor.as_mut().filter(|_| self.modal.is_none()) {
+            e.paste(s);
         } else if self.modal.is_some() {
             if let Some(e) = self.modal.as_mut().and_then(modal_edit) {
                 e.insert(s);
@@ -1093,6 +1174,10 @@ impl App {
         if self.modal.is_some() {
             self.modal_key(raw, k);
             return;
+        }
+        if self.editor.is_some() {
+            self.status = None;
+            return self.editor_key(raw, k);
         }
         if self.focus == Focus::Runner {
             match self.set.keymap.step(&[k]) {
@@ -1140,18 +1225,19 @@ impl App {
         let s = self.standard.iter().cloned().map(|p| (Section::Standard, p));
         let pins = self.set.pins.pins.iter().map(|p| (Section::Pinned, pin(p)));
         let d = self.disks.iter().cloned().map(|p| (Section::Disks, p));
-        s.chain(pins).chain(d).collect()
+        s.chain(pins).chain(d).chain([(Section::Trash, self.trash_place())]).collect()
     }
 
-    /// Строки боковой панели: `None` — заголовок секции. Диск занимает две строки, если все помещаются.
+    /// Строки боковой панели: `None` — заголовок секции, последний — черта над корзиной. Диск занимает две строки, если все помещаются.
     pub fn side_rows(&self) -> Vec<Option<usize>> {
         let (s, p, d) = (self.standard.len(), self.set.pins.pins.len(), self.disks.len());
         let mut v: Vec<Option<usize>> = (0..s).map(Some).collect();
         v.push(None);
         v.extend((s..s + p).map(Some));
         v.push(None);
-        let lines = if v.len() + d * 2 + 2 <= self.areas.sidebar.height as usize { 2 } else { 1 };
+        let lines = if v.len() + d * 2 + 4 <= self.areas.sidebar.height as usize { 2 } else { 1 };
         v.extend((s + p..s + p + d).flat_map(|i| std::iter::repeat_n(Some(i), lines)));
+        v.extend([None, Some(s + p + d)]);
         v
     }
 
@@ -1321,7 +1407,7 @@ impl App {
         if files_only && self.focus != Focus::Files {
             return;
         }
-        if self.refuse_in_archive(a) {
+        if self.act_in_trash(a) || self.refuse_in_archive(a) {
             return;
         }
         let clear = self.set.config.clear_selection_on_move;
@@ -1480,7 +1566,9 @@ impl App {
                 };
                 self.modal = Some(Modal::Confirm { title, lines, yes });
             }
-            Action::Undo => match self.undo.last() {
+            Action::Edit => self.open_editor(),
+            Action::EmptyTrash => {} // обработано в act_in_trash
+            Action::Undo => match self.undo.last_useful() {
                 None => self.say(tr!("отменять нечего", "nothing to undo")),
                 Some(e) => {
                     let lines = e.steps.iter().rev().flat_map(|s| s.lines()).collect();
@@ -1590,6 +1678,7 @@ impl App {
                 }
             }
             Action::GoFrequent => self.open_frequent(),
+            Action::GoTrash => self.cd(trashcan::root().into(), None),
             Action::GoStorage => self.open_stores(),
             Action::GoConfig => {
                 let c = &self.set.config.config_dir;
@@ -1656,7 +1745,7 @@ impl App {
     /// Вставка: свой буфер или системный, смотря куда копировали позже. `text` — что прислал терминал.
     fn paste(&mut self, policy: Conflict, text: Option<String>) {
         let dest = self.cwd();
-        if self.refuse_in_archive(Action::PasteNew) {
+        if self.act_in_trash(Action::PasteNew) || self.refuse_in_archive(Action::PasteNew) {
             return;
         }
         if !sysclip::available() {
@@ -1676,11 +1765,8 @@ impl App {
             self.say(tr!("буфер пуст", "the clipboard is empty"));
             return;
         };
-        let job = Job::Paste { items: c.items.clone(), dest, cut: c.cut, policy };
-        if c.cut {
-            self.clip = None;
-        }
-        self.submit(job);
+        let p = Pending { items: c.items.clone(), dest, cut: c.cut, source: Source::Own(c.gen), rows: vec![] };
+        self.start_paste(p, policy);
     }
 
     fn on_system(&mut self, f: Option<Files>, dest: PathBuf, policy: Conflict, text: Option<String>) {
@@ -1689,11 +1775,9 @@ impl App {
         let stale = |f: &Files| self.clip.as_ref().is_some_and(|c| c.stamp.as_ref() == Some(&f.stamp));
         match f.filter(|f| !stale(f) && text.as_ref().is_none_or(|t| sysclip::mentions(t, f))) {
             Some(f) => {
-                self.say(trf!("вставка из системного буфера, объектов: {}", "pasting from the system clipboard, items: {}", f.items.len()));
-                if f.cut {
-                    self.bg(|_| sysclip::clear());
-                }
-                self.submit(Job::Paste { items: f.items, dest, cut: f.cut, policy });
+                let n = f.items.len();
+                self.start_paste(Pending { items: f.items, dest, cut: f.cut, source: Source::System, rows: vec![] }, policy);
+                self.say(trf!("вставка из системного буфера, объектов: {n}", "pasting from the system clipboard, items: {n}"));
             }
             None if own || text.is_none() => self.paste_own(dest, policy),
             // вне полей ввода текст игнорируем: иначе он сработал бы как набор команд
@@ -2252,6 +2336,10 @@ impl App {
                 self.pm().sel.clear();
                 self.submit(Job::Trash(v));
             }
+            Yes::Purge(v) => {
+                self.pm().sel.clear();
+                self.submit(Job::Purge(v));
+            }
             Yes::Quit => self.quit = true,
             Yes::Undo => match self.undo.take() {
                 Taken::Entry(e) => {
@@ -2271,6 +2359,7 @@ impl App {
     fn entered(&mut self, s: String, purpose: Purpose) {
         match purpose {
             Purpose::Filter => {}
+            Purpose::RestoreTo(v) => self.restore_to(v, &s),
             Purpose::ArchivePassword { path, open } => self.archive_password(path, open, s),
             Purpose::Search(_) => {
                 if !s.is_empty() && !self.pm().find(false, true) {
@@ -2318,6 +2407,7 @@ impl App {
     /// Нужна ли частая перерисовка.
     pub fn animating(&self) -> bool {
         self.tasks.active() > 0
+            || self.editor.as_ref().is_some_and(|e| e.painting)
             || self.preview_since.elapsed() < Duration::from_millis(400)
             || matches!(&self.modal, Some(Modal::Find(f)) if f.walking)
             || matches!(&self.modal, Some(Modal::Grep(g)) if g.busy)
@@ -2375,7 +2465,7 @@ impl App {
 
     /// Какая картинка будет на экране в следующем кадре.
     pub fn visible_image(&self) -> Option<u64> {
-        let covered = self.modal.is_some() || self.runner_view == RunnerView::Full;
+        let covered = self.modal.is_some() || self.editor.is_some() || self.runner_view == RunnerView::Full;
         self.preview.as_ref().filter(|_| !covered).and_then(|p| p.image.as_ref()).map(|i| i.id)
     }
 

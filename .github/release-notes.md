@@ -1,11 +1,11 @@
 A terminal file manager with previews, panels and background operations. English and Russian interface.
 
-## What's new in 0.7.0
+## What's new in 0.8.0
 
-- **Disks in the sidebar show their file system, used space and total size.** The bar turns yellow at 75% and red at 90%. This works for USB drives and for connected storage such as SMB, NFS, SFTP and cloud drives, if the server reports its size.
-- **Safe ejection (`F2`).** easy-tui asks first and warns you if the same device has other volumes. If the drive is in use, Linux and macOS show by which program.
-- **Stuck uploads are visible.** If a file cannot be uploaded to a storage, the storage name turns red and easy-tui tells you which file and what to do.
-- **Files can no longer be pasted at the top level of S3,** where only buckets are allowed. They used to wait in the upload queue forever.
+- **Pasting no longer overwrites silently.** `Ctrl+V` shows all taken names in one list, with sizes and which file is newer. For each one choose replace, skip or keep both, or press `a` to apply the choice to all.
+- **Trash inside the program (`g t`).** See where each file came from and when it was deleted, put it back, look into deleted folders, or empty the trash. On macOS this includes files deleted in Finder.
+- **Edit text right in the preview (`e`).** With undo, syntax colors and mouse selection. If another program changes the file meanwhile, easy-tui asks instead of overwriting it.
+- **Live logs.** A `.log` file opens at its end and new lines appear by themselves, with errors in red and warnings in yellow. Scroll up to pause.
 
 ## Downloads
 
@@ -42,12 +42,12 @@ To start: `easy-tui`. To update: download the new file and repeat the first comm
 
 ---
 
-## Что нового в 0.7.0
+## Что нового в 0.8.0
 
-- **У дисков в боковой панели видны файловая система, занятое место и общий размер.** Полоска желтеет с 75% и краснеет с 90%. Работает для флешек и для подключённых хранилищ: SMB, NFS, SFTP, облачных дисков, если сервер сообщает размер.
-- **Безопасное извлечение (`F2`).** Программа спросит подтверждение и предупредит, если на том же устройстве есть другие разделы. Если диск занят, на Linux и macOS видно, какой программой.
-- **Видно, что застряло при выгрузке.** Если файл не загружается в хранилище, имя хранилища краснеет, а программа подсказывает, какой это файл и что делать.
-- **В корень S3 больше нельзя вставить файл:** там бывают только бакеты, и файл вечно висел бы в очереди.
+- **Вставка больше ничего не затирает молча.** `Ctrl+V` показывает все совпавшие имена одним списком: размеры и какой файл новее. Для каждого можно выбрать «заменить», «пропустить» или «оставить оба», а `a` ставит всем так же.
+- **Корзина внутри программы (`g t`).** Видно, откуда файл и когда удалён. Его можно вернуть, заглянуть в удалённую папку или очистить корзину. На macOS работает и для файлов, удалённых в Finder.
+- **Правка текста прямо в превью (`e`).** С отменой, подсветкой и выделением мышью. Если файл тем временем изменила другая программа, easy-tui спросит, а не затрёт её правку.
+- **Живой журнал.** Файл `.log` открывается с конца, новые строки появляются сами, ошибки красные, предупреждения жёлтые. Прокрутите вверх, и журнал замрёт.
 
 ### Установка на Arch Linux, Manjaro, EndeavourOS
 

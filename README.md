@@ -14,6 +14,8 @@ A terminal file manager written in Rust: rich previews, several panels, backgrou
 ## Features
 
 - **Previews:** code, Markdown, images, PDF, Office documents, archives, audio and video.
+- **Quick edits** in the preview, and log files that update as they grow.
+- **Trash as a folder:** see where each file came from and put it back.
 - **Panels:** as many as fit, with a sidebar for pinned folders and disks.
 - **Background operations:** copying, moving and archiving with progress, speed and cancelling.
 - **Search:** by file name and, live as you type, inside files.
@@ -84,9 +86,11 @@ Icons need a [Nerd Font](https://www.nerdfonts.com) selected in your terminal. W
 | `t` `Tab` `Shift+Tab` `w` | new panel, next, previous, close |
 | `S` | sidebar; `m` pins the current folder |
 | `Ctrl+c` `Ctrl+x` | copy, cut |
-| `Ctrl+v` / `p` | paste and replace / keep both (`file_1.txt`) |
+| `Ctrl+v` / `p` | paste, asking about taken names / paste without asking, keeping both (`file_1.txt`) |
 | `Shift+↑↓`, `Ctrl+↑↓`, `Space`, `Ctrl+a` | range, move without clearing, one file, everything |
 | `d` / `D` | move to trash / delete permanently |
+| `g t` | open the trash: restore, delete for good, empty |
+| `e` | edit text right in the preview |
 | `r` `a` | rename (several files open in your editor), create (`name/` makes a folder) |
 | `f` | find a file by name in this folder and below (fzf) |
 | `F` | filter the list as you type; an empty filter shows everything |
@@ -118,6 +122,30 @@ Open a folder, press `g`, then `r`, and start typing. Matching lines appear with
 - Lowercase text ignores case; a capital letter makes the search case-sensitive. Regular expressions work: `error|warning`.
 - Files listed in `.gitignore` are searched only if nothing was found elsewhere.
 - The first 5000 lines are shown.
+
+### When names are taken
+
+Pasting with `Ctrl+v` shows all taken names in one list: what you are pasting, what is already there and which is newer. `Space` or a click changes the decision for a file: replace, skip or keep both. `a` applies it to all, `Enter` starts, `Esc` cancels the paste. Identical files are skipped by default, and an older file never replaces a newer one unless you choose so. Files inside folders with the same name are listed too.
+
+### Trash
+
+Press `g t` or click “Trash” at the bottom of the sidebar. The latest deletions come first, and the preview shows where a file came from and when it was deleted.
+
+- `Enter` puts the file back. If the name is taken there, the restored file gets `_1`.
+- `D` deletes the selected items for good, `C` empties the trash. Both ask first.
+- `→` opens a deleted folder, so you can copy out a single file.
+- You can drop files onto “Trash” with the mouse.
+- **macOS:** files deleted in Finder go back to their place too. If the program asks for a folder instead, or cannot delete an item for good, give your terminal Full Disk Access (System Settings → Privacy & Security) and restart it.
+
+### Editing in the preview
+
+Press `e` on a text file. `Ctrl+s` saves, `Esc` leaves and asks if there are unsaved changes. `Ctrl+z` and `Ctrl+y` undo and redo, `Shift` with arrows or the mouse selects, `Ctrl+c`, `Ctrl+x` and `Ctrl+v` copy, cut and paste, using the whole line when nothing is selected. Text from other programs is pasted by your terminal: `Cmd+V` or `Ctrl+Shift+V`.
+
+If another program changes the file meanwhile, easy-tui asks instead of overwriting it. The encoding and line endings stay as they were. The limit is 2 MB; for larger files use your editor with `Enter`.
+
+### Live logs
+
+A `.log` file opens at its end, and new lines appear by themselves. Errors are red, warnings yellow. Scroll up (`K` or the wheel) and the log pauses, with a count of new lines at the bottom; go back to the end and it is live again. Logs in storage and archives do not update by themselves.
 
 ### Tools
 

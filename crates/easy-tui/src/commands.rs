@@ -6,7 +6,7 @@ use crate::runner::Runner;
 use crossterm::event::{MouseButton, MouseEventKind};
 use easy_tui_core::config::{self, RunMode};
 use easy_tui_core::keymap::{Bind, Code, Key, Row};
-use easy_tui_core::{arcfs, proc, tr, trf};
+use easy_tui_core::{arcfs, proc, tr, trashcan, trf};
 use ratatui::layout::{Position, Rect};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -171,6 +171,9 @@ impl App {
     /// Настоящая папка на диске: для архива — та, где он лежит.
     pub fn real_cwd(&self) -> PathBuf {
         let p = self.cwd();
+        if trashcan::is_root(&p) {
+            return easy_tui_core::places::home();
+        }
         arcfs::outer(&p).and_then(|a| a.parent().map(Path::to_path_buf)).unwrap_or(p)
     }
 

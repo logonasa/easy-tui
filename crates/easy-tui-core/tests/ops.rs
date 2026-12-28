@@ -20,7 +20,7 @@ fn wait(t: &Arc<Task>) -> Status {
     t.status()
 }
 fn paste(m: &mut Manager, items: &[PathBuf], dest: &Path, cut: bool, policy: Conflict) -> Status {
-    wait(&m.submit(Job::Paste { items: items.to_vec(), dest: dest.into(), cut, policy }))
+    wait(&m.submit(Job::Paste { items: items.to_vec(), dest: dest.into(), cut, policy, plan: None }))
 }
 fn put(p: &Path, s: &str) {
     fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -172,7 +172,7 @@ fn cancel_leaves_no_garbage() {
     fs::File::create(&big).unwrap().set_len(8 << 30).unwrap(); // разреженный
     put(&d.2.join("big"), "old");
     for policy in [Overwrite, Rename] {
-        let t = m.submit(Job::Paste { items: vec![big.clone()], dest: d.2.clone(), cut: false, policy });
+        let t = m.submit(Job::Paste { items: vec![big.clone()], dest: d.2.clone(), cut: false, policy, plan: None });
         while t.progress.done.load(std::sync::atomic::Ordering::Relaxed) == 0 {
             assert!(t.active());
             std::thread::yield_now();
@@ -189,7 +189,7 @@ fn parallel_pastes_do_not_clobber() {
     let (d, mut m) = (dirs(), manager());
     put(&d.1.join("f.txt"), "x");
     let ts: Vec<_> = (0..12)
-        .map(|_| m.submit(Job::Paste { items: vec![d.1.join("f.txt")], dest: d.2.clone(), cut: false, policy: Rename }))
+        .map(|_| m.submit(Job::Paste { items: vec![d.1.join("f.txt")], dest: d.2.clone(), cut: false, policy: Rename, plan: None }))
         .collect();
     assert!(ts.iter().all(|t| wait(t) == Status::Done));
     assert_eq!(ls(&d.2).len(), 12);
@@ -302,7 +302,7 @@ fn undo_moves_but_not_overwrites() {
     put(&d.1.join("f"), "1");
     put(&d.1.join("dir/x"), "2");
     let go = |m: &mut Manager, n: &str, policy| {
-        let t = m.submit(Job::Paste { items: vec![d.1.join(n)], dest: d.2.clone(), cut: true, policy });
+        let t = m.submit(Job::Paste { items: vec![d.1.join(n)], dest: d.2.clone(), cut: true, policy, plan: None });
         assert_eq!(wait(&t), Status::Done);
         t.take_undo()
     };
@@ -316,4 +316,36 @@ fn undo_moves_but_not_overwrites() {
     put(&d.2.join("f"), "чужой");
     put(&d.2.join("dir/y"), "3");
     assert!(go(&mut m, "f", Overwrite).is_empty() && go(&mut m, "dir", Overwrite).is_empty());
+}
+
+#[test]
+fn choices_for_taken_names() {
+    use easy_tui_core::clash::{Choice, Plan};
+    for cut in [false, true] {
+        let d = dirs();
+        fs::create_dir_all(d.1.join("box/in")).unwrap();
+        fs::create_dir_all(d.2.join("box/in")).unwrap();
+        for n in ["box/keep", "box/both", "box/late", "box/in/over", "top"] {
+            fs::write(d.1.join(n), "new").unwrap();
+            fs::write(d.2.join(n), "old").unwrap();
+        }
+        fs::write(d.1.join("box/free"), "new").unwrap();
+        let plan: Plan = [("box/keep", Choice::Skip), ("box/both", Choice::Both), ("box/in/over", Choice::Replace), ("top", Choice::Both)]
+            .map(|(n, c)| (d.2.join(n), c))
+            .into();
+        let mut m = manager();
+        let t = m.submit(Job::Paste { items: vec![d.1.join("box"), d.1.join("top")], dest: d.2.clone(), cut, policy: Overwrite, plan: Some(plan) });
+        wait(&t);
+        assert_eq!(t.status(), Status::Done);
+        let read = |n: &str| fs::read_to_string(d.2.join(n)).unwrap_or_default();
+        // о `late` решения нет: он появился после вопроса и не должен пропасть
+        for (n, want) in [("box/keep", "old"), ("box/both", "old"), ("box/both_1", "new"), ("box/late", "old"), ("box/late_1", "new"),
+            ("box/in/over", "new"), ("box/free", "new"), ("top", "old"), ("top_1", "new"), ("box/keep_1", "")] {
+            assert_eq!(read(n), want, "{n}, cut: {cut}");
+        }
+        assert!(d.1.join("box/keep").exists());
+        assert_eq!([d.1.join("box/free").exists(), d.1.join("box/in").exists(), d.1.join("top").exists()], [!cut; 3]);
+        assert_eq!(t.ratio(), 1.0);
+        assert!(fs::read_dir(&d.2).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(".part")));
+    }
 }

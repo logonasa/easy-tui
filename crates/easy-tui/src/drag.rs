@@ -95,6 +95,9 @@ impl App {
         let inside = |r: Rect| at.y > r.y && at.y + 1 < r.bottom();
         if let Some((i, r)) = a.panels.iter().find(|(_, r)| r.contains(at)) {
             let p = &self.panels[*i];
+            if easy_tui_core::trashcan::holds(&p.path) {
+                return None;
+            }
             if inside(*r) && !easy_tui_core::arcfs::holds(&p.path) {
                 let e = p.view.get(p.offset + (at.y - r.y - 1) as usize).map(|x| &p.entries[*x]);
                 if let Some(e) = e.filter(|e| e.is_dir && allowed(items, &e.path)) {
@@ -110,7 +113,9 @@ impl App {
             let row = a.side_offset + (at.y - a.sidebar.y - 1) as usize;
             let i = self.side_rows().get(row).copied().flatten()?;
             let p = self.side_items().get(i)?.1.path.clone();
-            return allowed(items, &p).then(|| Target { place: Place::Dir(p), rect: line(a.sidebar), fill: true });
+            // чужие файлы в корзину не принимаем: `items` у них ещё неизвестны
+            let ok = if easy_tui_core::trashcan::is_root(&p) { !items.is_empty() } else { allowed(items, &p) };
+            return ok.then(|| Target { place: Place::Dir(p), rect: line(a.sidebar), fill: true });
         }
         None
     }
@@ -129,6 +134,9 @@ impl App {
             self.resizing = false;
             self.modal_mouse(m.kind, at);
             return;
+        }
+        if self.editor.is_some() && !self.resizing && !self.on_edge(m.kind, at) {
+            return self.editor_mouse(m.kind, at);
         }
         if self.preview_mouse(m.kind, at) || self.select_text(m.kind, at) {
             return;
@@ -177,6 +185,13 @@ impl App {
         }
     }
 
+    /// Нажали на границу превью.
+    fn on_edge(&self, k: MouseEventKind, at: Position) -> bool {
+        let r = self.areas.preview;
+        let edge = r.width > 0 && !self.preview_big && (r.top()..r.bottom()).contains(&at.y) && (at.x == r.x || at.x + 1 == r.x);
+        edge && k == MouseEventKind::Down(MouseButton::Left)
+    }
+
     /// Граница превью и выделение текста в нём. `true` — событие обработано.
     fn preview_mouse(&mut self, k: MouseEventKind, at: Position) -> bool {
         let r = self.areas.preview;
@@ -196,8 +211,7 @@ impl App {
                 _ => return true,
             }
         }
-        let edge = r.width > 0 && !self.preview_big && (r.top()..r.bottom()).contains(&at.y) && (at.x == r.x || at.x + 1 == r.x);
-        if edge && k == MouseEventKind::Down(MouseButton::Left) {
+        if self.on_edge(k, at) {
             self.press = None;
             self.drag = None;
             self.resizing = true;
@@ -337,6 +351,9 @@ impl App {
                 }
                 vec![path]
             };
+            if easy_tui_core::trashcan::is_root(&p.path) {
+                return; // щелчок не должен возвращать файл, а имя в корзине не настоящее — тащить нечего
+            }
             self.press = Some(Press { items, panel: *i, row, open, reset });
         } else if a.processes.contains(at) {
             self.focus = Focus::Processes;
@@ -356,10 +373,11 @@ impl App {
     fn drop_own(&mut self, d: Drag, copy: bool) {
         // из архива файлы только копируются
         let inside = d.items.iter().any(|p| easy_tui_core::arcfs::is_inside(p));
-        let copy = copy || inside;
+        let copy = copy || inside || d.items.iter().any(|p| easy_tui_core::trashcan::holds(p));
         match d.target.map(|t| t.place) {
             Some(Place::Terminal) if inside => self.say(tr!("терминал не видит файлов внутри архива: сначала скопируйте их", "the terminal cannot see files inside an archive: copy them out first")),
             Some(Place::Terminal) => self.type_paths(&d.items),
+            Some(Place::Dir(dest)) if easy_tui_core::trashcan::is_root(&dest) => self.drop_to_trash(d.items),
             Some(Place::Dir(dest)) => {
                 let how = if copy { "copy" } else { self.set.config.drop_action.as_str() };
                 match how {
@@ -375,7 +393,7 @@ impl App {
     fn put(&mut self, items: Vec<PathBuf>, dest: PathBuf, cut: bool) {
         self.pm().sel.clear();
         // чужие файлы не затираем: при совпадении имён добавится `_1`
-        self.submit(Job::Paste { items, dest, cut, policy: Conflict::Rename });
+        self.submit(Job::Paste { items, dest, cut, policy: Conflict::Rename, plan: None });
     }
 
     fn type_paths(&mut self, items: &[PathBuf]) {
@@ -465,7 +483,7 @@ impl App {
         self.receiving = None;
         self.status = None;
         let cut = staging.is_some();
-        let t = self.submit(Job::Paste { items, dest, cut, policy: Conflict::Rename });
+        let t = self.submit(Job::Paste { items, dest, cut, policy: Conflict::Rename, plan: None });
         if let Some(s) = staging {
             self.staging.push((t.id, s));
         }

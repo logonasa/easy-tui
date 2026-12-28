@@ -11,10 +11,13 @@ mod dnd;
 mod diff;
 mod drag;
 mod edit;
+mod editor;
 mod icons;
+mod live;
 mod markdown;
 mod opener;
 mod panel;
+mod paste;
 mod places;
 mod preview;
 mod runner;
@@ -22,6 +25,7 @@ mod search;
 mod stores;
 mod sysclip;
 mod textsel;
+mod trash;
 mod tools;
 mod tools_ui;
 #[cfg(unix)]
@@ -485,7 +489,8 @@ async fn main_loop(app: &mut App, term: &mut Term, rx: &mut tokio::sync::mpsc::U
         }
 
         // ждём событие; без фоновой работы просыпаемся раз в секунду и зря не рисуем
-        let nap = Duration::from_millis(if app.animating() { 100 } else { 1000 });
+        let painting = app.editor.as_ref().is_some_and(|e| e.painting);
+        let nap = Duration::from_millis(if painting { 5 } else if app.animating() { 100 } else { 1000 });
         let next = tokio::select! {
             _ = &mut closed => return Ok(()),
             m = tokio::time::timeout(nap, rx.recv()) => m,
@@ -529,6 +534,7 @@ async fn main_loop(app: &mut App, term: &mut Term, rx: &mut tokio::sync::mpsc::U
             last_poll = Instant::now();
             polls += 1;
             app.poll_stores();
+            app.poll_log();
             let disks = std::mem::take(&mut app.want_disks) || polls.is_multiple_of(10);
             app.poll(disks);
         }

@@ -69,6 +69,10 @@ impl Icons {
         }
     }
 
+    pub fn trash(self) -> &'static str {
+        self.task(Kind::Trash)
+    }
+
     pub fn task(self, k: Kind) -> &'static str {
         match k {
             Kind::Copy => self.pick("\u{f0c5}", "⧉", "cp"),
@@ -77,6 +81,7 @@ impl Icons {
             Kind::Delete => self.pick("\u{f00d}", "✖", "rm"),
             Kind::Compress => self.pick("\u{f410}", "▤", "7z"),
             Kind::Undo => self.pick("\u{f0e2}", "↶", "<-"),
+            Kind::Restore => self.pick("\u{f0e2}", "↶", "<-"),
             #[cfg(unix)]
             Kind::Perms => self.pick("\u{f084}", "⚿", "ch"),
             Kind::Extract => self.pick("\u{f0c6}", "▥", "un"),

@@ -129,6 +129,9 @@ pub fn has_ext(name: &str, list: &[&str]) -> bool {
 }
 
 pub fn read_dir(dir: &Path, cancel: &CancellationToken) -> io::Result<Vec<Entry>> {
+    if crate::trashcan::is_root(dir) {
+        return crate::trashcan::read_dir();
+    }
     if let Some(r) = crate::arcfs::read_dir(dir, cancel) {
         return r;
     }

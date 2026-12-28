@@ -5,7 +5,7 @@ use crate::theme::Palette;
 use anyhow::{bail, Context, Result};
 use easy_tui_core::config::Config;
 use easy_tui_core::entry::{self, ext_of, human_size, Entry};
-use easy_tui_core::{arcfs, archive, proc, storage, CancellationToken};
+use easy_tui_core::{arcfs, archive, proc, storage, trashcan, CancellationToken};
 use image::DynamicImage;
 use ratatui::layout::Size;
 use ratatui::style::{Modifier, Style};
@@ -20,8 +20,8 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 use syntect::easy::HighlightLines;
-use syntect::highlighting::{Color as SynColor, ScopeSelectors, StyleModifier, Theme as SynTheme, ThemeItem, ThemeSettings};
-use syntect::parsing::SyntaxSet;
+use syntect::highlighting::{Color as SynColor, HighlightIterator, HighlightState, Highlighter, ScopeSelectors, StyleModifier, Theme as SynTheme, ThemeItem, ThemeSettings};
+use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 use crate::textsel::{self, Grid, Point};
 use std::collections::HashMap;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -37,6 +37,8 @@ pub struct Key {
     pub mtime: Option<SystemTime>,
     pub size: (u16, u16),
     pub page: usize,
+    /// Журнал показывается с конца, до этого размера.
+    pub live: Option<u64>,
 }
 
 pub struct Image {
@@ -103,7 +105,7 @@ pub struct Env {
 }
 
 pub fn build(key: &Key, env: &Env, cancel: &CancellationToken) -> Result<Preview> {
-    let mut b = Builder { key, env, cancel, lines: vec![], image: None, pages: None };
+    let mut b = Builder { key, env, cancel, lines: vec![], head: 0, image: None, pages: None };
     if let Some(s) = arcfs::stat(&key.path).filter(|_| arcfs::is_inside(&key.path)) {
         if s.is_dir {
             b.dir()?;
@@ -116,7 +118,19 @@ pub fn build(key: &Key, env: &Env, cancel: &CancellationToken) -> Result<Preview
         }
         return Ok(Preview::new(b.lines, key.size.0 as usize, env.cfg.preview_wrap));
     }
-    let e = Entry::read(key.path.clone())?;
+    if trashcan::is_root(&key.path) {
+        b.dir()?;
+        return Ok(Preview::new(b.lines, key.size.0 as usize, env.cfg.preview_wrap));
+    }
+    if let Some(i) = trashcan::item(&key.path).filter(|i| i.real == key.path) {
+        let from = i.from.as_ref().map_or(tr!("неизвестно", "unknown").into(), |p| p.display().to_string());
+        b.field(tr!("Откуда", "From"), from);
+        b.field(tr!("Удалён", "Deleted"), fmt_time(i.when()));
+        b.lines.push(Line::default().into());
+        b.head = b.lines.len();
+    }
+    let mut e = Entry::read(key.path.clone())?;
+    e.name = crate::trash::name_of(&key.path);
     if e.broken {
         b.text(trf!("Битая ссылка → {}", "Broken link → {}", e.link_target.unwrap_or_default().display()));
     } else if e.is_dir {
@@ -253,6 +267,8 @@ struct Builder<'a> {
     env: &'a Env,
     cancel: &'a CancellationToken,
     lines: Vec<Text>,
+    /// Сколько строк сверху — сведения из корзины, а не содержимое.
+    head: usize,
     image: Option<Image>,
     pages: Option<usize>,
 }
@@ -390,6 +406,82 @@ fn read_capped(r: impl Read, cap: u64) -> std::io::Result<Vec<u8>> {
     Ok(v)
 }
 
+fn number(n: usize, digits: usize, p: &Palette) -> [Vec<Span<'static>>; 2] {
+    [format!("{n:>digits$} "), " ".repeat(digits + 1)].map(|s| vec![Span::styled(s, Style::new().fg(p.border))])
+}
+
+fn syntax_of(name: &str, text: &str) -> Option<&'static SyntaxReference> {
+    let set = syntaxes();
+    set.find_syntax_by_extension(name)
+        .or_else(|| set.find_syntax_by_extension(&ext_alias(&ext_of(name))))
+        .or_else(|| set.find_syntax_by_first_line(text.lines().next().unwrap_or("")))
+}
+
+/// Подсветка для редактора: помнит состояние перед каждой строкой и пересчитывает только то, что ниже правки.
+#[derive(Default)]
+pub struct Paint {
+    theme: SynTheme,
+    /// Состояние перед строкой с этим номером.
+    states: Vec<(ParseState, HighlightState)>,
+    on: bool,
+}
+
+/// Состояние каждой строки занимает память.
+const PAINT_LINES: usize = 20_000;
+
+impl Paint {
+    pub fn new(name: &str, text: &str, p: &Palette) -> Paint {
+        let theme = syn_theme(p);
+        let Some(s) = syntax_of(name, text) else { return Paint::default() };
+        let first = (ParseState::new(s), HighlightState::new(&Highlighter::new(&theme), ScopeStack::new()));
+        Paint { theme, states: vec![first], on: true }
+    }
+
+    /// Строка `n` изменилась.
+    pub fn forget(&mut self, n: usize) {
+        self.states.truncate(n + 1);
+    }
+
+    /// Доводит расчёт до строки `n`, но не дольше `limit`. `false` — ещё не дошёл.
+    pub fn reach(&mut self, lines: &[String], n: usize, limit: Duration) -> bool {
+        if !self.on || lines.len() > PAINT_LINES {
+            return true;
+        }
+        let t = std::time::Instant::now();
+        while self.states.len() <= n {
+            if t.elapsed() > limit {
+                return false;
+            }
+            self.line(lines, self.states.len() - 1);
+        }
+        true
+    }
+
+    /// Цвет каждого символа строки `n`; пусто — без подсветки или до строки ещё не дошёл расчёт.
+    pub fn line(&mut self, lines: &[String], n: usize) -> Vec<ratatui::style::Color> {
+        if !self.on || lines.len() > PAINT_LINES || n >= self.states.len() {
+            return vec![];
+        }
+        let h = Highlighter::new(&self.theme);
+        let mut out = vec![];
+        let (mut parse, mut state) = self.states[n].clone();
+        // подсветка строк вроде минифицированного JS стоит секунды
+        if lines[n].len() < 2000 {
+            let l = format!("{}\n", lines[n]);
+            if let Ok(ops) = parse.parse_line(&l, syntaxes()) {
+                for (st, s) in HighlightIterator::new(&mut state, &ops, &l, &h) {
+                    let c = st.foreground;
+                    out.extend(s.chars().map(|_| ratatui::style::Color::Rgb(c.r, c.g, c.b)));
+                }
+            }
+        }
+        if self.states.len() == n + 1 {
+            self.states.push((parse, state));
+        }
+        out
+    }
+}
+
 impl Builder<'_> {
     fn text(&mut self, s: impl AsRef<str>) {
         let st = Style::new().fg(self.env.pal.fg);
@@ -435,6 +527,9 @@ impl Builder<'_> {
     }
 
     fn file(&mut self, e: &Entry) -> Result<()> {
+        if let Some(size) = self.key.live {
+            return self.log(e, size);
+        }
         let ext = e.ext();
         // такие форматы читаются целиком: по сети это долго и может быть платно
         const LIMIT: u64 = 50 << 20;
@@ -462,12 +557,49 @@ impl Builder<'_> {
                 return Err(err);
             }
             // превью формата не удалось — показываем причину и сведения о файле
-            self.lines.clear();
+            self.lines.truncate(self.head);
             self.image = None;
             self.pages = None;
             self.lines.push(Line::styled(clean(&format!("{err:#}")), Style::new().fg(self.env.pal.orange)).into());
             self.lines.push(Line::default().into());
             self.binary(e)?;
+        }
+        Ok(())
+    }
+
+    /// Конец журнала: строки окрашены по важности.
+    fn log(&mut self, e: &Entry, size: u64) -> Result<()> {
+        let mut f = File::open(self.path())?;
+        let size = size.min(f.metadata()?.len());
+        if looks_binary(&read_capped(&mut f, 8192)?) {
+            return self.binary(e);
+        }
+        f.seek(SeekFrom::Start(0))?;
+        let limit = self.env.cfg.preview_text_kb * 1024;
+        let (s, _, cut) = crate::live::tail(&mut f, size, limit)?;
+        let all = s.lines().count();
+        let skip = all.saturating_sub(MAX_LINES);
+        if cut || skip > 0 {
+            let shown: usize = s.lines().skip(skip).map(|l| l.len() + 1).sum();
+            self.note(trf!("показан конец: {} из {}", "showing the end: {} of {}", human_size(shown as u64), human_size(size)));
+        }
+        // номера строк известны, только если файл прочитан с начала
+        let numbers = self.env.cfg.preview_line_numbers && !cut;
+        let digits = all.to_string().len().max(3);
+        let p = self.env.pal.clone();
+        for (i, l) in s.lines().enumerate().skip(skip) {
+            if self.cancel.is_cancelled() {
+                break;
+            }
+            let l = crate::live::plain(l);
+            let text = &l[..l.floor_char_boundary(LONG_LINE)];
+            let mut spans = vec![Span::styled(clean(text), Style::new().fg(crate::live::color(text, &p)))];
+            if text.len() < l.len() {
+                spans.push(Span::styled(" …", Style::new().fg(p.muted)));
+            }
+            let raw = text.contains('\t').then(|| text.chars().filter(|c| *c == '\t' || !clean(c.encode_utf8(&mut [0; 4])).is_empty()).collect());
+            let lead = if numbers { number(i + 1, digits, &p) } else { [vec![], vec![]] };
+            self.lines.push(Text { lead, raw, ..Line::from(spans).into() });
         }
         Ok(())
     }
@@ -481,13 +613,7 @@ impl Builder<'_> {
         if enc != "UTF-8" {
             self.note(trf!("кодировка: {enc}", "encoding: {enc}"));
         }
-        let first = s.lines().next().unwrap_or("");
-        let set = syntaxes();
-        let syn = set
-            .find_syntax_by_extension(&e.name)
-            .or_else(|| set.find_syntax_by_extension(&ext_alias(&ext_of(&e.name))))
-            .or_else(|| set.find_syntax_by_first_line(first));
-        self.code(&s, syn, self.env.cfg.preview_line_numbers);
+        self.code(&s, syntax_of(&e.name, &s), self.env.cfg.preview_line_numbers);
         if e.size.unwrap_or(0) > head.len() as u64 {
             self.note(trf!("… показано {} из {}", "… showing {} of {}", human_size(head.len() as u64), human_size(e.size.unwrap_or(0))));
         }
@@ -520,7 +646,7 @@ impl Builder<'_> {
             }
             let raw = cut.contains('\t').then(|| cut.chars().filter(|c| *c == '\t' || !clean(c.encode_utf8(&mut [0; 4])).is_empty()).collect());
             let lead = if numbers {
-                [format!("{:>digits$} ", i + 1), " ".repeat(digits + 1)].map(|s| vec![Span::styled(s, Style::new().fg(p.border))])
+                number(i + 1, digits, &p)
             } else {
                 [vec![], vec![]]
             };
@@ -559,7 +685,7 @@ impl Builder<'_> {
         let (s, _) = decode(&head);
         let w = self.width();
         let lines = crate::markdown::render(&s, w, &self.env.pal, |code, lang| {
-            let mut b = Builder { key: self.key, env: self.env, cancel: self.cancel, lines: vec![], image: None, pages: None };
+            let mut b = Builder { key: self.key, env: self.env, cancel: self.cancel, lines: vec![], head: 0, image: None, pages: None };
             b.code(code, syntaxes().find_syntax_by_token(&ext_alias(lang)), false);
             b.lines
         });
@@ -1006,7 +1132,7 @@ mod tests {
         Env { cfg: Config::default(), pal: Palette::new(&Default::default()), icons: Icons::Ascii, picker }
     }
     fn show(p: &Path, proto: Option<ProtocolType>) -> Preview {
-        let key = Key { path: p.into(), mtime: None, size: (60, 30), page: 0 };
+        let key = Key { path: p.into(), mtime: None, size: (60, 30), page: 0, live: None };
         build(&key, &env(proto), &CancellationToken::new()).unwrap()
     }
     fn text(p: &Path) -> String {
@@ -1140,7 +1266,7 @@ mod tests {
         let p = d.path().join("a.txt");
         std::fs::write(&p, "ab ".repeat(3000)).unwrap();
         let mut e = env(None);
-        let key = Key { path: p, mtime: None, size: (40, 10), page: 0 };
+        let key = Key { path: p, mtime: None, size: (40, 10), page: 0, live: None };
         let v = build(&key, &e, &CancellationToken::new()).unwrap();
         assert_eq!((&v).text(((0, 0), (v.rows.len() - 1, u16::MAX))), "ab ".repeat(3000));
         e.cfg.preview_wrap = false;

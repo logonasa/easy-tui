@@ -70,6 +70,15 @@ impl Journal {
         self.entries.last()
     }
 
+    /// Последнее действие, кроме удалений, которые уже вернули из самой корзины.
+    pub fn last_useful(&mut self) -> Option<&Entry> {
+        let back = |s: &Step| matches!(s, Step::Trashed { was, .. } if was.symlink_metadata().is_ok());
+        while self.entries.last().is_some_and(|e| e.steps.iter().all(back)) {
+            self.take();
+        }
+        self.entries.last()
+    }
+
     pub fn push(&mut self, steps: Vec<Step>, tries: u8) {
         // то, что не вернулось дважды, больше не загораживает более ранние действия
         if steps.is_empty() || tries >= 2 {
@@ -142,6 +151,22 @@ mod tests {
         assert!(matches!(a.take(), Taken::Empty) && Journal::load(f.clone()).last().is_none());
         #[cfg(unix)]
         assert_eq!(std::os::unix::fs::MetadataExt::mode(&fs::metadata(p).unwrap()) & 0o777, 0o600);
+    }
+
+    #[test]
+    fn skips_what_is_back_in_place() {
+        let d = tempfile::tempdir().unwrap();
+        let (here, gone) = (d.path().join("here"), d.path().join("gone"));
+        fs::write(&here, "").unwrap();
+        let del = |v: &[&PathBuf]| v.iter().map(|p| Step::Trashed { was: (*p).clone(), at: None, since: 5 }).collect::<Vec<_>>();
+        let mut j = Journal::load(None);
+        j.push(step("1"), 0);
+        j.push(del(&[&here, &gone]), 0);
+        j.push(del(&[&here]), 0);
+        // часть файлов ещё в корзине — действие остаётся
+        assert_eq!(j.last_useful().unwrap().steps.len(), 2);
+        fs::write(&gone, "").unwrap();
+        assert_eq!(j.last_useful().unwrap().steps, step("1"));
     }
 
     #[test]

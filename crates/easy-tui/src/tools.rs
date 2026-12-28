@@ -1,6 +1,7 @@
 //! Окна инструментов: что занимает место, контрольные суммы, дубликаты, синхронизация папок, права.
 use crate::app::{App, Modal, Msg};
 use crate::edit::Edit;
+use crate::paste::Pending;
 use easy_tui_core::dupes::{self, Group};
 use easy_tui_core::entry::human_size;
 use easy_tui_core::keymap::{Code, Key};
@@ -50,6 +51,7 @@ pub enum What {
     Sums { rows: Vec<Sum>, check: bool, expect: Edit, progress: Arc<dupes::Progress> },
     Dupes { groups: Vec<Group>, marks: HashSet<PathBuf>, progress: Arc<dupes::Progress> },
     Sync { dst: PathBuf, panels: (u64, u64), rows: Vec<(Diff, bool)>, report: Report, files: Arc<AtomicU64> },
+    Clash(Pending),
     #[cfg(unix)]
     Perms(Box<Perms>),
 }
@@ -118,6 +120,7 @@ impl Tool {
             What::Sums { rows, .. } => rows.len(),
             What::Dupes { groups, .. } => groups.iter().map(|g| g.files.len() + 1).sum(),
             What::Sync { rows, .. } => rows.len(),
+            What::Clash(p) => p.rows.len(),
             #[cfg(unix)]
             What::Perms(_) => 0,
         }
@@ -144,8 +147,17 @@ impl Tool {
                 Some((groups[g].files[i?].path.clone(), groups[g].size))
             }
             What::Sync { rows, .. } => rows.get(self.sel).map(|r| (self.base.join(&r.0.rel), r.0.size)),
+            What::Clash(_) => None,
             #[cfg(unix)]
             What::Perms(_) => None,
+        }
+    }
+
+    fn change(&mut self, back: bool) {
+        if let What::Clash(p) = &mut self.what {
+            if let Some(r) = p.rows.get_mut(self.sel) {
+                r.next(back);
+            }
         }
     }
 
@@ -169,6 +181,9 @@ impl Tool {
     }
 
     fn toggle_all(&mut self) {
+        if let What::Clash(p) = &mut self.what {
+            return p.same_for_all(self.sel);
+        }
         match &mut self.what {
             What::Dupes { groups, marks, .. } => {
                 if marks.is_empty() {
@@ -191,7 +206,7 @@ impl Tool {
 }
 
 impl App {
-    fn open_tool(&mut self, base: PathBuf, busy: bool, what: What) -> (u64, CancellationToken) {
+    pub fn open_tool(&mut self, base: PathBuf, busy: bool, what: What) -> (u64, CancellationToken) {
         self.gen += 1;
         let cancel = CancellationToken::new();
         self.modal = Some(Modal::Tool(Box::new(Tool {
@@ -317,7 +332,7 @@ impl App {
     fn start_sync(&mut self, from: u64, to: u64) {
         let path = |id| self.panels.iter().find(|p| p.id == id).map(|p| p.path.clone());
         let (Some(src), Some(dst)) = (path(from), path(to)) else { return };
-        if [&src, &dst].iter().any(|p| easy_tui_core::arcfs::holds(p)) {
+        if [&src, &dst].iter().any(|p| easy_tui_core::arcfs::holds(p) || easy_tui_core::trashcan::holds(p)) {
             return self.err(tr!("синхронизация не работает с открытым архивом", "sync does not work with an open archive"));
         }
         let files = Arc::new(AtomicU64::new(0));
@@ -447,12 +462,19 @@ impl App {
         let _ = raw;
         let page = (t.body.height as isize - 1).max(1);
         match k.code {
+            Code::Enter if matches!(t.what, What::Clash(_)) => {
+                if let What::Clash(p) = std::mem::replace(&mut t.what, What::Sums { rows: vec![], check: true, expect: Edit::default(), progress: Default::default() }) {
+                    self.finish_paste(p, easy_tui_core::fsops::Conflict::Overwrite);
+                }
+                return false;
+            }
             Code::Up | Code::Char('k') => t.by(-1),
             Code::Down | Code::Char('j') => t.by(1),
             Code::PageUp => t.by(-page),
             Code::PageDown => t.by(page),
             Code::Home => t.by(isize::MIN / 2),
             Code::End => t.by(isize::MAX / 2),
+            Code::Char(' ') | Code::Left | Code::Right if matches!(t.what, What::Clash(_)) => t.change(k.code == Code::Left),
             Code::Char(' ') if matches!(t.what, What::Dupes { .. } | What::Sync { .. }) => {
                 t.toggle();
                 t.by(1);
@@ -748,6 +770,7 @@ impl App {
                     match &t.what {
                         // галочка в начале строки или повторный щелчок по строке
                         What::Dupes { .. } | What::Sync { .. } if x < 6 || again => t.toggle(),
+                        What::Clash(_) if again || crate::paste::on_button(&t, x) => t.change(false),
                         What::Usage { .. } if again => keep = self.usage_enter(&mut t),
                         _ => {}
                     }

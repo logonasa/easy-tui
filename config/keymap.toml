@@ -37,13 +37,15 @@ preview_up         = ["K"]  # Scroll preview or PDF back
 # File operations
 cut                = ["ctrl+x"]  # Cut
 copy               = ["ctrl+c"]  # Copy
-paste_overwrite    = ["ctrl+v"]  # Paste, replacing files
+paste_overwrite    = ["ctrl+v"]  # Paste, asking about taken names
 paste_rename       = ["p"]  # Paste, keeping both (adds _1)
 create             = ["a"]  # New file or folder (name/)
 rename             = ["r"]  # Rename; several files open in the editor
 trash              = ["d"]  # Move to trash
 delete             = ["D"]  # Delete permanently
 undo               = ["u"]  # Undo the last action
+edit               = ["e"]  # Edit text in the preview
+empty_trash        = ["C"]  # Empty the trash
 copy_path          = ["y"]  # Copy path to the system clipboard
 
 # Selection
@@ -83,6 +85,7 @@ diff               = ["i f"]  # Compare two files, or a file with git
 go_home            = ["g h"]  # Home folder
 go_downloads       = ["g d"]  # Downloads folder
 go_frequent        = ["g f"]  # Frequent folders
+go_trash           = ["g t"]  # Trash
 go_storage         = ["g s"]  # Storage: S3, SMB, NFS, SFTP, clouds
 go_config          = ["g c"]  # Configuration folder
 go_to              = ["g space"]  # Go to a path

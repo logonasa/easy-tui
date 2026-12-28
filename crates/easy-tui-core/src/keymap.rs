@@ -192,13 +192,15 @@ actions! {
     "Файловые операции" {
         Cut "cut" ["ctrl+x"] "Вырезать";
         Copy "copy" ["ctrl+c"] "Копировать";
-        PasteOver "paste_overwrite" ["ctrl+v"] "Вставить с заменой";
+        PasteOver "paste_overwrite" ["ctrl+v"] "Вставить; о совпавших именах спросить";
         PasteNew "paste_rename" ["p"] "Вставить без замены (суффикс _1)";
         Create "create" ["a"] "Создать файл или каталог (имя/)";
         Rename "rename" ["r"] "Переименовать; несколько — в редакторе";
         Trash "trash" ["d"] "В корзину";
         Delete "delete" ["D"] "Удалить навсегда";
         Undo "undo" ["u"] "Отменить последнее действие";
+        Edit "edit" ["e"] "Править текст в превью";
+        EmptyTrash "empty_trash" ["C"] "Очистить корзину";
         CopyPath "copy_path" ["y"] "Скопировать путь в системный буфер";
     }
     "Выделение" {
@@ -238,6 +240,7 @@ actions! {
         GoHome "go_home" ["g h"] "Домашний каталог";
         GoDownloads "go_downloads" ["g d"] "Каталог загрузок";
         GoFrequent "go_frequent" ["g f"] "Частые папки";
+        GoTrash "go_trash" ["g t"] "Корзина";
         GoStorage "go_storage" ["g s"] "Хранилища: S3, SMB, NFS, SFTP, облака";
         GoConfig "go_config" ["g c"] "Каталог конфигурации";
         GoTo "go_to" ["g space"] "Перейти по пути";
@@ -275,7 +278,10 @@ fn aliases(a: Action) -> &'static str {
         PreviewUp | PreviewDown => "просмотр страница page",
         Cut => "переместить перенести move",
         Copy => "duplicate",
-        PasteOver => "перезаписать overwrite",
+        PasteOver => "заменить перезаписать пропустить overwrite replace skip",
+        Edit => "редактор редактировать изменить блокнот nano vim editor modify change",
+        EmptyTrash => "удалить всё purge bin clear",
+        GoTrash => "удалённые вернуть восстановить trash bin recycle deleted restore",
         PasteNew => "duplicate",
         Create => "новый папка добавить каталог mkdir touch add",
         Rename => "имя массово mv bulk name",

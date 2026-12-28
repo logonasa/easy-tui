@@ -61,6 +61,9 @@ pub fn draw(f: &mut Frame, a: &App, area: Rect, t: &mut Tool) {
         t.body = r;
         return perms(f, r, x, &t.note, p);
     }
+    if let What::Clash(_) = &t.what {
+        return crate::paste::draw(f, area, t, p);
+    }
     let spin = if t.busy { format!(" {}", SPIN[a.anim % 8]) } else { String::new() };
     let half = (area.width as usize).min(110) / 2;
     let base = short(&t.base, half);
@@ -80,6 +83,7 @@ pub fn draw(f: &mut Frame, a: &App, area: Rect, t: &mut Tool) {
                 tr!("Enter — начать, Space — отметить, a — все, Tab — поменять местами", "Enter to start, Space to mark, a all, Tab to swap")
             },
         ),
+        What::Clash(_) => return,
         #[cfg(unix)]
         What::Perms(_) => return,
     };
@@ -151,6 +155,7 @@ fn summary(t: &Tool) -> String {
             }
             trf!("будет скопировано {n} ({}) · одинаковых: {}{extra}", "to copy: {n} ({}) · identical: {}{extra}", human_size(size), report.same)
         }
+        What::Clash(_) => String::new(),
         #[cfg(unix)]
         What::Perms(_) => String::new(),
     }

@@ -148,7 +148,13 @@ pub fn to_trash(p: &Path) -> Result<Option<PathBuf>> {
         return \"\"\n\
         end run";
     match osascript(SCRIPT, &[p]) {
-        Ok(s) if !exists(p) => Ok((!s.is_empty()).then(|| PathBuf::from(s.trim_end_matches('/')))),
+        Ok(s) if !exists(p) => {
+            let at = (!s.is_empty()).then(|| PathBuf::from(s.trim_end_matches('/')));
+            if let Some(at) = &at {
+                trash_log(|log| log.push((at.clone(), p.into(), now())));
+            }
+            Ok(at)
+        }
         _ => {
             // Finder недоступен (например, вход по SSH)
             ::trash::delete(p)?;
@@ -166,6 +172,12 @@ fn restore(was: &Path, at: Option<&Path>, _since: i64) -> Result<()> {
     if fs::rename(at, was).is_ok() {
         return Ok(());
     }
+    finder_move(at, was)
+}
+
+/// Переносит объект средствами Finder: ему корзина доступна всегда.
+#[cfg(target_os = "macos")]
+pub(crate) fn finder_move(at: &Path, was: &Path) -> Result<()> {
     const SCRIPT: &str = "on run argv\n\
         set t to (POSIX file (item 1 of argv)) as alias\n\
         set d to (POSIX file (item 2 of argv)) as alias\n\
@@ -186,6 +198,41 @@ fn osascript(script: &str, args: &[&Path]) -> Result<String> {
         bail!("{}", String::from_utf8_lossy(&o.stderr).trim());
     }
     Ok(String::from_utf8_lossy(&o.stdout).trim_end_matches('\n').to_string())
+}
+
+/// Что лежит в корзине, по словам Finder.
+#[cfg(target_os = "macos")]
+pub(crate) fn finder_trash() -> Result<Vec<PathBuf>> {
+    const SCRIPT: &str = "set out to \"\"\n\
+        tell application \"Finder\"\n\
+        repeat with i in (get items of trash)\n\
+        set out to out & POSIX path of (i as alias) & linefeed\n\
+        end repeat\n\
+        end tell\n\
+        return out";
+    Ok(osascript(SCRIPT, &[])?.lines().filter(|l| !l.is_empty()).map(|l| PathBuf::from(l.trim_end_matches('/'))).collect())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn finder_empty() -> Result<()> {
+    osascript("tell application \"Finder\" to empty trash", &[]).map(|_| ())
+}
+
+/// Откуда и когда удалено: macOS другим программам этого не сообщает, поэтому список свой.
+/// Где лежит, прежний путь, время.
+#[cfg(target_os = "macos")]
+pub(crate) fn trash_log<T>(f: impl FnOnce(&mut Vec<(PathBuf, PathBuf, i64)>) -> T) -> T {
+    let Some(p) = crate::state::file("trash.json") else { return f(&mut vec![]) };
+    let _lock = crate::state::lock(&p);
+    let mut v: Vec<_> = fs::read(&p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let was = v.clone();
+    let r = f(&mut v);
+    if v != was {
+        if let Ok(b) = serde_json::to_vec(&v) {
+            let _ = crate::state::write(&p, &b);
+        }
+    }
+    r
 }
 
 /// Заголовок окна подтверждения.

@@ -3,6 +3,7 @@
 //! Файл сначала пишется во временный сосед, затем атомарно встаёт на место: обрыв или
 //! нехватка места не портят файл, который собирались заменить.
 use crate::trf;
+use crate::clash::{Choice, Plan};
 use crate::undo::{self, Step};
 use crate::naming::{reserve, unique_path};
 use crate::CancellationToken;
@@ -17,6 +18,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 pub struct Progress {
     pub done: AtomicU64,
     pub total: AtomicU64,
+    /// Сколько файлов пропущено по выбору пользователя.
+    pub kept: AtomicU64,
 }
 
 pub struct Ctx<'a> {
@@ -26,6 +29,8 @@ pub struct Ctx<'a> {
     pub verify_content: bool,
     /// Сюда операция записывает, что можно отменить.
     pub undo: &'a std::sync::Mutex<Vec<Step>>,
+    /// Что делать с занятыми именами; `None` — заменять.
+    pub plan: Option<&'a Plan>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +60,7 @@ fn label(p: &Path) -> String {
 }
 
 /// Один и тот же объект ФС (в том числе через bind mount или жёсткую ссылку).
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -184,10 +189,17 @@ fn temp_name() -> String {
 }
 
 fn same_content(a: &Path, b: &Path, ctx: &Ctx) -> Result<bool> {
+    equal(a, b, ctx.cancel)
+}
+
+/// Совпадает ли содержимое файлов.
+pub fn equal(a: &Path, b: &Path, cancel: &CancellationToken) -> Result<bool> {
     let (mut a, mut b) = (File::open(a)?, File::open(b)?);
     let (mut x, mut y) = (Vec::new(), Vec::new());
     loop {
-        ctx.check()?;
+        if cancel.is_cancelled() {
+            bail!(CANCELLED);
+        }
         x.clear();
         y.clear();
         (&mut a).take(1 << 18).read_to_end(&mut x)?;
@@ -248,18 +260,49 @@ fn transfer_inner(src: &Path, dst: &Path, cut: bool, by_rename: bool, ctx: &Ctx,
     if dst_meta.is_none() {
         fs::create_dir(dst).with_context(|| label(dst))?;
     }
-    let before = errs.len();
+    let (before, kept) = (errs.len(), ctx.progress.kept.load(Relaxed));
     for e in fs::read_dir(src).with_context(|| label(src))? {
         let e = e.with_context(|| label(src))?;
-        transfer(&e.path(), &dst.join(e.file_name()), cut, by_rename, ctx, errs)?;
+        let (from, to) = (e.path(), dst.join(e.file_name()));
+        match taken(&from, &to, ctx) {
+            None | Some(Choice::Replace) => transfer(&from, &to, cut, by_rename, ctx, errs)?,
+            Some(Choice::Skip) => skip(&from, ctx)?,
+            Some(Choice::Both) => {
+                let is_dir = is_real_dir(&from);
+                let to = reserve(dst, &e.file_name(), is_dir).with_context(|| label(dst))?;
+                let had = errs.len();
+                transfer(&from, &to, cut, by_rename, ctx, errs)?;
+                if errs.len() > had && !is_dir && fs::symlink_metadata(&from).is_ok() {
+                    let _ = fs::remove_file(&to);
+                }
+            }
+        }
     }
     if dst_meta.is_none() {
         copy_meta(&meta, dst);
     }
     ctx.add(1);
-    if cut && errs.len() == before {
+    // в исходной папке остались пропущенные файлы
+    if cut && errs.len() == before && ctx.progress.kept.load(Relaxed) == kept {
         fs::remove_dir(src).with_context(|| label(src))?;
     }
+    Ok(())
+}
+
+/// Решение для занятого имени; `None` — имя свободно или решать нечего.
+fn taken(src: &Path, dst: &Path, ctx: &Ctx) -> Option<Choice> {
+    let plan = ctx.plan?;
+    let old = fs::symlink_metadata(dst).ok()?;
+    if old.is_dir() && is_real_dir(src) {
+        return None; // папки сливаются
+    }
+    // файл появился уже после вопроса: не затираем его
+    Some(plan.get(dst).copied().unwrap_or(Choice::Both))
+}
+
+fn skip(src: &Path, ctx: &Ctx) -> Result<()> {
+    ctx.progress.kept.fetch_add(1, Relaxed);
+    ctx.add(weigh(src, ctx)?);
     Ok(())
 }
 
@@ -307,11 +350,14 @@ pub fn paste(items: &[PathBuf], dest: &Path, cut: bool, policy: Conflict, ctx: &
         }
         let plain = dest.join(name);
         let onto_itself = same_file(src, &plain);
+        let choice = if onto_itself { None } else { taken(src, &plain, ctx) };
         if cut && onto_itself {
             out.push(plain); // уже на месте
+        } else if choice == Some(Choice::Skip) {
+            skip(src, ctx)?;
         } else {
             // копия поверх самой себя превращается в `_1`, а не портит файл
-            let fresh = policy == Conflict::Rename || onto_itself;
+            let fresh = policy == Conflict::Rename || onto_itself || choice == Some(Choice::Both);
             let dst = if fresh { reserve(dest, name, is_dir).with_context(|| label(dest))? } else { plain };
             let before = errs.len();
             // слияние с существующим каталогом и замену файла вернуть назад нельзя

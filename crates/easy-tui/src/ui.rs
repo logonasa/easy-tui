@@ -1,5 +1,5 @@
 //! Отрисовка. Рисуются только видимые строки, поэтому размер каталога на скорость не влияет.
-use easy_tui_core::{lang, tr, trf};
+use easy_tui_core::{lang, tr, trashcan, trf};
 use crate::app::{Grep, App, Finder, Focus, Modal, Purpose, RunnerView, Section};
 use crate::commands::Help;
 use crate::drag::{Origin, Place};
@@ -201,6 +201,12 @@ fn sidebar(f: &mut Frame, a: &mut App, r: Rect) {
         let l = match row {
             None => {
                 heads += 1;
+                if heads == 3 {
+                    if n >= off {
+                        put(f, inner, n - off, Line::styled("─".repeat(w), Style::new().fg(p.border)));
+                    }
+                    continue;
+                }
                 let (i, t) = if heads == 1 {
                     (ic.pick("\u{f08d}", "◆", "*"), "Pinned")
                 } else {
@@ -226,6 +232,7 @@ fn sidebar(f: &mut Frame, a: &mut App, r: Rect) {
                     Section::Standard => ic.place(&pl.name),
                     Section::Pinned => ic.pick("\u{f07b}", "▸", "/"),
                     Section::Disks if storage::is_remote(&pl.path) => ic.pick("\u{f0c2}", "☁", "~"),
+                    Section::Trash => ic.trash(),
                     Section::Disks => ic.pick("\u{f0a0}", "◉", "o"),
                 };
                 let here = pl.path == *cwd;
@@ -291,8 +298,8 @@ fn panel(f: &mut Frame, a: &mut App, i: usize, r: Rect) {
     ]);
     let git = pn.git.as_ref().map(|g| branch(g, a.icons, r.width as usize / 3));
     let used = 8 + git.as_ref().map_or(0, |g| g.width());
-    let head = short_path(&pn.path.display().to_string(), (r.width as usize).saturating_sub(used));
-    let icon = if arcfs::holds(&pn.path) { a.icons.pick("\u{f1c6}", "▥", "") } else { a.icons.pick("\u{f07c}", "", "") };
+    let head = short_path(&crate::trash::shown(&pn.path), (r.width as usize).saturating_sub(used));
+    let icon = if trashcan::holds(&pn.path) { a.icons.trash() } else if arcfs::holds(&pn.path) { a.icons.pick("\u{f1c6}", "▥", "") } else { a.icons.pick("\u{f07c}", "", "") };
     let mut top = title(icon, &head, active, &p);
     if let Some(g) = git {
         top.push_span(Span::styled(g, Style::new().fg(p.aqua)));
@@ -433,13 +440,32 @@ fn preview(f: &mut Frame, a: &mut App, r: Rect) {
         return;
     }
     let p = a.pal.clone();
-    let name = a.preview_key.as_ref().and_then(|k| k.path.file_name()).map_or(String::new(), |n| clean(&n.to_string_lossy()));
-    let head = if name.is_empty() { "Preview".into() } else { fit(&name, r.width.saturating_sub(8) as usize).trim_end().to_string() };
+    if let Some(mut e) = a.editor.take() {
+        let (head, bottom) = crate::editor::titles(&e, r.width.saturating_sub(6) as usize);
+        let bottom = Line::styled(format!(" {bottom} "), Style::new().fg(p.muted));
+        let inner = frame(f, r, title(a.icons.pick("\u{f044}", "✎", ""), &head, true, &p), Some(bottom), true, &p);
+        crate::editor::draw(f, inner, &mut e, a.modal.is_none(), &p);
+        a.editor = Some(e);
+        return;
+    }
+    let name = a.preview_key.as_ref().map_or(String::new(), |k| match trashcan::is_root(&k.path) {
+        true => crate::trash::shown(&k.path),
+        _ => clean(&crate::trash::name_of(&k.path)),
+    });
+    let live = a.is_live();
+    let mark = match (live, a.follows()) {
+        (true, true) => tr!(" · живой", " · live"),
+        (true, _) => tr!(" · пауза", " · paused"),
+        _ => "",
+    };
+    let head = if name.is_empty() { "Preview".into() } else { fit(&name, (r.width as usize).saturating_sub(8 + mark.width())).trim_end().to_string() + mark };
     let on = a.preview_big || a.resizing;
     let hint = a.preview_big.then(|| Line::styled(tr!(" Esc — назад, ↑↓ — прокрутка, ←→ — другой файл ", " Esc to go back, ↑↓ to scroll, ←→ for another file "), Style::new().fg(p.muted)));
+    let fresh = Some(a.live.fresh).filter(|n| live && *n > 0);
+    let hint = fresh.map(|n| Line::styled(trf!(" новых строк: {n} ", " new lines: {n} "), Style::new().fg(p.yellow))).or(hint);
     let inner = frame(f, r, title(a.icons.pick("\u{f06e}", "", ""), &head, on, &p), hint, on, &p);
     let Some(v) = a.preview.clone() else { return };
-    if a.preview_key.is_some() && a.preview_since.elapsed() > Duration::from_millis(250) && !a.preview_ready() {
+    if a.preview_key.is_some() && a.preview_since.elapsed() > Duration::from_millis(250) && !a.preview_ready() && !a.preview_kept {
         put(f, inner, 0, Line::styled(tr!(" загрузка…", " loading…"), Style::new().fg(p.muted)));
         return;
     }
@@ -708,13 +734,17 @@ fn footer(f: &mut Frame, a: &App, r: Rect) {
     }
     let pn = a.panel();
     let mut s = vec![];
+    if a.status.is_none() && a.editor.is_some() {
+        let keys = tr!(" Ctrl+S сохранить · Esc выйти · Ctrl+Z отменить · Ctrl+Y повторить · Shift+стрелки выделить · Ctrl+C / Ctrl+V", " Ctrl+S save · Esc leave · Ctrl+Z undo · Ctrl+Y redo · Shift+arrows select · Ctrl+C / Ctrl+V");
+        return f.render_widget(Line::styled(keys, Style::new().fg(p.muted)), r);
+    }
     if let Some((m, bad, _)) = &a.status {
         s.push(Span::styled(format!(" {} ", clean(m)), Style::new().fg(if *bad { p.red } else { p.green })));
     } else {
-        let mut path = pn.path.display().to_string();
+        let mut path = crate::trash::shown(&pn.path);
         if a.focus == Focus::Sidebar {
             if let Some((_, x)) = a.side_items().get(a.side) {
-                path = x.problem.clone().unwrap_or_else(|| x.path.display().to_string());
+                path = x.problem.clone().unwrap_or_else(|| crate::trash::shown(&x.path));
                 if let Space::Known { free, total, .. } = x.space {
                     path += &trf!("  свободно {} из {}", "  {} free of {}", human_size(free), human_size(total));
                 }
@@ -723,6 +753,8 @@ fn footer(f: &mut Frame, a: &App, r: Rect) {
         s.push(Span::styled(format!(" {} ", clean(&path)), Style::new().fg(p.fg)));
         let hint = match a.focus {
             Focus::Files if arcfs::holds(&pn.path) => tr!("внутри архива · Ctrl+C копировать · E распаковать всё", "inside an archive · Ctrl+C copy · E extract all"),
+            Focus::Files if trashcan::is_root(&pn.path) => tr!("Enter вернуть · → заглянуть в папку · D удалить · C очистить всё", "Enter restore · → look into a folder · D delete · C empty"),
+            Focus::Files if trashcan::holds(&pn.path) => tr!("папка в корзине · Ctrl+C копировать · ← назад", "a folder in the trash · Ctrl+C copy · ← back"),
             Focus::Files => "",
             Focus::Sidebar => tr!("Enter перейти · F2 извлечь · d открепить · J/K переставить · Esc назад", "Enter open · F2 eject · d unpin · J/K reorder · Esc back"),
             Focus::Processes => tr!("Enter подробности · d отменить/убрать · D очистить · P развернуть · Esc назад", "Enter details · d cancel/remove · D clear · P expand · Esc back"),

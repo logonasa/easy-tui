@@ -6,7 +6,7 @@ use easy_tui_core::eject::{self, Drive};
 use easy_tui_core::folders::{self, Folder};
 use easy_tui_core::keymap::{Code, Key};
 use easy_tui_core::session::{self, Session, Tab};
-use easy_tui_core::{arcfs, storage, tr, trf, undo};
+use easy_tui_core::{arcfs, storage, tr, trashcan, trf, undo};
 use ratatui::layout::{Position, Rect};
 use std::path::PathBuf;
 
@@ -153,7 +153,7 @@ impl App {
             return;
         }
         self.stay.1 = self.stay.1.saturating_add(1);
-        if self.stay.1 == 2 && !arcfs::holds(&p) {
+        if self.stay.1 == 2 && !arcfs::holds(&p) && !trashcan::holds(&p) {
             self.bg(move |_| {
                 if let Some(f) = folders::default_file() {
                     folders::visit(&f, &p);
@@ -247,9 +247,10 @@ impl App {
             let (path, file) = match arcfs::outer(&p.path) {
                 // архив в следующий раз не открываем, а встаём на него
                 Some(a) => (a.parent().unwrap_or(&a).to_path_buf(), Some(a)),
+                None if trashcan::holds(&p.path) => (easy_tui_core::places::home(), None),
                 None => (p.path.clone(), p.focus.clone().or_else(|| p.current().map(|e| e.path.clone()))),
             };
-            Tab { path, file, sort: p.sort.by, invert: p.sort.invert, hidden: p.show_hidden }
+            Tab { path, file, sort: p.sort_before.unwrap_or(p.sort).by, invert: p.sort_before.unwrap_or(p.sort).invert, hidden: p.show_hidden }
         };
         Session { tabs: self.panels.iter().map(tab).collect(), active: self.active }
     }

@@ -16,6 +16,8 @@ pub struct Panel {
     pub offset: usize,
     pub sel: Selection,
     pub sort: Sort,
+    /// Порядок, который был до входа в корзину.
+    pub sort_before: Option<Sort>,
     pub filter: String,
     pub search: String,
     pub show_hidden: bool,
@@ -45,6 +47,7 @@ impl Panel {
             offset: 0,
             sel: Selection::default(),
             sort,
+            sort_before: None,
             filter: String::new(),
             search: String::new(),
             show_hidden,

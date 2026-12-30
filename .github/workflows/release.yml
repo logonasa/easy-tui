@@ -1,10 +1,9 @@
-# Builds the packages for every system. A tag such as v0.3.0 also creates a DRAFT release:
-# nobody sees it until it is published by hand on the releases page.
+# A spare way to build the packages for every system: releases are normally built elsewhere.
+# Start it by hand on the Actions page. Started on a tag such as v0.3.0, it also creates a DRAFT
+# release: nobody sees it until it is published by hand on the releases page.
 # Its text comes from .github/release-notes.md: update both languages there before tagging.
 name: release
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
 permissions:
   contents: read

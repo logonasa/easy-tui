@@ -1,0 +1,31 @@
+--- a/hfs/catalog.c
++++ b/hfs/catalog.c
+@@ -323,12 +323,23 @@
+ }
+ 
+ void ASCIIToUnicode(const char* ascii, HFSUniStr255* unistr) {
+-  int count;
++  /* UTF-8; the caller passes decomposed names, as HFS+ requires */
++  const unsigned char* s = (const unsigned char*)ascii;
++  int count = 0;
+ 
+-  count = 0;
+-  while(ascii[count] != '\0') {
+-    unistr->unicode[count] = ascii[count];
+-    count++;
++  while(*s != '\0' && count < 254) {
++    unsigned int c = *s++;
++    int more = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
++    if(more)
++      c &= 0x3F >> more;
++    while(more-- > 0 && (*s & 0xC0) == 0x80)
++      c = (c << 6) | (*s++ & 0x3F);
++    if(c >= 0x10000) {
++      c -= 0x10000;
++      unistr->unicode[count++] = 0xD800 | (c >> 10);
++      c = 0xDC00 | (c & 0x3FF);
++    }
++    unistr->unicode[count++] = c;
+   }
+ 
+   unistr->length = count;

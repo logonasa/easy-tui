@@ -1,7 +1,8 @@
 #!/bin/bash
-# Собирает dist/easy-tui-<версия>-<процессор>.dmg со всеми утилитами внутри. Запускать на маке.
+# Собирает dist/easy-tui-<версия>-<процессор>.dmg со всеми утилитами внутри.
+# Работает на маке и на Linux; для Linux всё нужное есть в образе из packaging/macos/linux.
 #
-#   packaging/macos/build-dmg.sh           для процессора этого мака
+#   packaging/macos/build-dmg.sh           для процессора этого мака (на Linux — оба)
 #   packaging/macos/build-dmg.sh all       два файла: Apple Silicon и Intel
 #   packaging/macos/build-dmg.sh arm64 | x86_64
 #
@@ -22,8 +23,12 @@ FONT=JetBrainsMonoNerdFontMono-Regular.ttf
 FONT_URL=https://github.com/ryanoasis/nerd-fonts/raw/v3.4.0/patched-fonts/JetBrainsMono/Ligatures/Regular/$FONT
 FONT_LICENSE_URL=https://raw.githubusercontent.com/JetBrains/JetBrainsMono/v2.304/OFL.txt
 
+[ "$(uname -s)" = Darwin ] && MAC=1 || MAC=
+
 say() { printf '\n==> %s\n' "$*"; }
 die() { printf 'Ошибка: %s\n' "$*" >&2; exit 1; }
+
+sha() { if [ $MAC ]; then shasum -a 256 "$1"; else sha256sum "$1"; fi | cut -d' ' -f1; }
 
 # fetch <адрес> <sha256> <файл>
 fetch() {
@@ -31,27 +36,36 @@ fetch() {
     curl -fL --retry 3 --progress-bar -o "$3.part" "$1" || die "не скачался $1"
     mv "$3.part" "$3"
   fi
-  [ "$(shasum -a 256 "$3" | cut -d' ' -f1)" = "$2" ] || { rm -f "$3"; die "контрольная сумма не совпала: $1"; }
+  [ "$(sha "$3")" = "$2" ] || { rm -f "$3"; die "контрольная сумма не совпала: $1"; }
 }
 
-[ "$(uname -s)" = Darwin ] || die "dmg собирается только на macOS"
 [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
 command -v unzip >/dev/null || die "не найдена программа unzip"
-xcode-select -p >/dev/null 2>&1 || die "нужны инструменты Apple: xcode-select --install"
-for c in cargo rustup codesign hdiutil otool; do
+if [ $MAC ]; then
+  xcode-select -p >/dev/null 2>&1 || die "нужны инструменты Apple: xcode-select --install"
+  NEED="cargo rustup codesign hdiutil otool"
+else
+  [ "$SIGN_ID$NOTARY_PROFILE" = - ] || die "подпись разработчика пока делается только на маке"
+  [ "$(uname -m)" = x86_64 ] || die "на Linux сборка рассчитана на процессор x86_64"
+  NEED="cargo rustup clang ld64.lld llvm-objdump rcodesign mkfs.hfsplus fsck.hfsplus hfsplus dmg python3"
+fi
+for c in $NEED; do
   command -v "$c" >/dev/null || die "не найдена программа $c"
 done
 
 HOST=$(uname -m)
 # оболочка под Rosetta представляется как x86_64
-[ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = 1 ] && HOST=arm64
+[ $MAC ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = 1 ] && HOST=arm64
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)
 [ -n "$VERSION" ] || die "не нашёл версию в Cargo.toml"
 CACHE=$ROOT/target/dmg/cache
 mkdir -p "$CACHE" "$ROOT/dist"
 
 sign() {
-  if [ "$SIGN_ID" = - ]; then
+  local f
+  if [ ! $MAC ]; then
+    for f in "$@"; do rcodesign sign "$f" >"$CACHE/sign.log" 2>&1 || { cat "$CACHE/sign.log" >&2; die "не подписался $f"; }; done
+  elif [ "$SIGN_ID" = - ]; then
     codesign --force --sign - "$@"
   else
     codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$@"
@@ -68,8 +82,9 @@ build() {
       triple=x86_64-apple-darwin; cpu="Intel processor"; cpu_ru="процессор Intel"
       rc=amd64; rc_sum=e87e6578a46f1f4fc6c47f06cc998b738c6ef4499ead8409f1a85fef63386213 ;;
   esac
-  case $HOST in
-    arm64) mm=micromamba-osx-arm64; mm_sum=488515013ecdeb3756bb81439a58d612866abecd0b3f3bbbc69de5e31a04efff ;;
+  case $MAC$HOST in
+    x86_64) mm=micromamba-linux-64; mm_sum=73ffc9f5294c552c6abf3c647a014e3076a19e6dccd01286302e923a1cba9d1d ;;
+    1arm64) mm=micromamba-osx-arm64; mm_sum=488515013ecdeb3756bb81439a58d612866abecd0b3f3bbbc69de5e31a04efff ;;
     *) mm=micromamba-osx-64; mm_sum=0d6a447ffb45a422089b10da0ee284a975e3c511e8445d561ce527626c542324 ;;
   esac
   local work=$ROOT/target/dmg/$arch
@@ -81,6 +96,9 @@ build() {
   say "[$arch] Собираю easy-tui"
   rustup target add "$triple"
   # remap: чтобы имя пользователя этого мака не осталось внутри программы
+  # на Linux вместо библиотек Apple — списки функций, которыми пользуется программа
+  [ $MAC ] || export SDKROOT=$HERE/linux/sdk CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=$HERE/linux/mac-clang.sh \
+    CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER=$HERE/linux/mac-clang.sh
   (cd "$ROOT" && MACOSX_DEPLOYMENT_TARGET=13.0 RUSTFLAGS="--remap-path-prefix=$HOME=~" \
     cargo build --release --locked -p easy-tui --target "$triple")
 
@@ -122,12 +140,15 @@ build() {
   chmod -R u+w "$app"
 
   say "[$arch] Подписываю"
-  xattr -cr "$app"
+  [ ! $MAC ] || xattr -cr "$app"
   sign "$res"/tools/lib/*.dylib "$res"/tools/bin/*
   sign "$app"
-  codesign --verify --deep --strict "$app"
+  [ ! $MAC ] || codesign --verify --deep --strict "$app"
 
-  if [ "$arch" = "$HOST" ] || arch "-$arch" /usr/bin/true 2>/dev/null; then
+  if [ ! $MAC ]; then
+    say "[$arch] Проверяю файлы программы (запустить их можно только на маке)"
+    python3 "$HERE/linux/check.py" "$app" "$arch" 13.0
+  elif [ "$arch" = "$HOST" ] || arch "-$arch" /usr/bin/true 2>/dev/null; then
     say "[$arch] Проверяю, что всё запускается"
     selftest "$app"
   else
@@ -150,8 +171,12 @@ build() {
   sed "s/@CPU@/$cpu/" "$HERE/readme.txt" >"$stage/READ ME FIRST.txt"
   sed "s/@CPU@/$cpu_ru/" "$HERE/readme.ru.txt" >"$stage/Сначала прочитай.txt"
   ln -s /Applications "$stage/Applications"
-  hdiutil create -quiet -ov -fs HFS+ -format UDZO -imagekey zlib-level=9 -volname "easy-tui $VERSION" -srcfolder "$stage" "$out"
-  hdiutil verify -quiet "$out"
+  if [ $MAC ]; then
+    hdiutil create -quiet -ov -fs HFS+ -format UDZO -imagekey zlib-level=9 -volname "easy-tui $VERSION" -srcfolder "$stage" "$out"
+    hdiutil verify -quiet "$out"
+  else
+    image "$stage" "$work/image.hfs" "$out"
+  fi
   # иначе macOS найдёт здесь вторую копию приложения и может открыть её вместо установленной
   rm -rf "$stage"
   if [ "$SIGN_ID" != - ]; then
@@ -165,6 +190,27 @@ build() {
   $out ($(du -h "$out" | cut -f1 | tr -d ' '))"
 }
 
+# Диск HFS+ и его сжатие без hdiutil
+image() {
+  local stage=$1 hfs=$2 out=$3
+  # HFS+ хранит «й» и «ё» двумя знаками
+  python3 - "$stage" <<'PY'
+import os, sys, unicodedata
+for d, dirs, files in os.walk(sys.argv[1], topdown=False):
+    for n in dirs + files:
+        m = unicodedata.normalize("NFD", n)
+        if m != n:
+            os.rename(os.path.join(d, n), os.path.join(d, m))
+PY
+  rm -f "$hfs" "$out"
+  truncate -s "$(($(du -sm --apparent-size "$stage" | cut -f1) * 21 / 20 + 16))M" "$hfs"
+  mkfs.hfsplus -v "easy-tui $VERSION" "$hfs" >/dev/null
+  hfsplus --symlinks clone_link "$hfs" addall "$stage" / >/dev/null
+  fsck.hfsplus -fn "$hfs" || die "файловая система dmg с ошибками"
+  dmg --compression zlib --level 9 build "$hfs" "$out" >/dev/null
+  rm -f "$hfs"
+}
+
 plat() { case $1 in arm64) echo osx-arm64 ;; *) echo osx-64 ;; esac; }
 
 # Копирует только те библиотеки, от которых утилиты действительно зависят.
@@ -176,7 +222,7 @@ libs() {
       [ -f "$f" ] || continue
       case " $SEEN " in *" ${f##*/} "*) continue ;; esac
       SEEN="$SEEN ${f##*/}"
-      for name in $(otool -L "$f" | awk 'NR > 1 { print $1 }'); do
+      for name in $(if [ $MAC ]; then otool -L "$f"; else llvm-objdump --macho --dylibs-used "$f"; fi | awk 'NR > 1 { print $1 }'); do
         case $name in
           /usr/lib/* | /System/*) continue ;;
           @rpath/*) name=${name##*/} ;;
@@ -210,7 +256,7 @@ selftest() {
 }
 
 case ${1:-host} in
-  host) ARCHS=$HOST ;;
+  host) if [ $MAC ]; then ARCHS=$HOST; else ARCHS="arm64 x86_64"; fi ;;
   all) ARCHS="arm64 x86_64" ;;
   arm64 | x86_64) ARCHS=$1 ;;
   *) die "непонятный параметр $1: можно arm64, x86_64 или all" ;;

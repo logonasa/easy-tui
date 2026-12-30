@@ -113,6 +113,28 @@ fn pump(mut r: impl Read, ctx: &Ctx) -> String {
     String::from_utf8_lossy(&text).into_owned()
 }
 
+/// Замораживает процесс на время паузы или пускает дальше. Процесс ещё не дождались, его номер занят им.
+fn suspend(k: &Child, on: bool) {
+    #[cfg(unix)]
+    // SAFETY: сигнал своему дочернему процессу
+    unsafe {
+        libc::kill(k.id() as i32, if on { libc::SIGSTOP } else { libc::SIGCONT });
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn NtSuspendProcess(process: std::os::windows::io::RawHandle) -> i32;
+            fn NtResumeProcess(process: std::os::windows::io::RawHandle) -> i32;
+        }
+        let h = std::os::windows::io::AsRawHandle::as_raw_handle(k);
+        // SAFETY: дескриптор принадлежит живому `Child`
+        unsafe {
+            if on { NtSuspendProcess(h) } else { NtResumeProcess(h) };
+        }
+    }
+}
+
 /// Ждёт все процессы конвейера, показывая прогресс первого.
 pub(crate) fn wait(mut kids: Vec<Child>, ctx: &Ctx) -> Result<()> {
     ctx.progress.total.store(100, Relaxed);
@@ -127,6 +149,7 @@ pub(crate) fn wait(mut kids: Vec<Child>, ctx: &Ctx) -> Result<()> {
             }
         }
         let mut codes = vec![None; kids.len()];
+        let mut asleep = false;
         while codes.iter().any(Option::is_none) {
             if ctx.cancel.is_cancelled() {
                 for k in &mut kids {
@@ -134,6 +157,12 @@ pub(crate) fn wait(mut kids: Vec<Child>, ctx: &Ctx) -> Result<()> {
                     let _ = k.wait();
                 }
                 bail!(CANCELLED);
+            }
+            if ctx.progress.flow.paused() != asleep {
+                asleep = !asleep;
+                for (k, _) in kids.iter().zip(&codes).filter(|x| x.1.is_none()) {
+                    suspend(k, asleep);
+                }
             }
             for (k, c) in kids.iter_mut().zip(&mut codes) {
                 if c.is_none() {

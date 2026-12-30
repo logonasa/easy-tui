@@ -356,7 +356,10 @@ impl App {
             }
             self.press = Some(Press { items, panel: *i, row, open, reset });
         } else if a.processes.contains(at) {
-            self.focus = Focus::Processes;
+            self.press_task(at);
+            if self.modal.is_none() {
+                self.focus = Focus::Processes;
+            }
         } else if a.clipboard.contains(at) {
             self.focus = Focus::Clipboard;
         } else if a.sidebar.contains(at) {
@@ -425,6 +428,13 @@ impl App {
             Some(Modal::Help(_)) => return self.help_mouse(k, at),
             Some(Modal::Frequent(_)) => return self.frequent_mouse(k, at),
             Some(Modal::Diff(_)) => return self.diff_mouse(k),
+            Some(Modal::Limit(_)) => return self.limit_mouse(k, at),
+            Some(Modal::Task { .. }) => {
+                if k == MouseEventKind::Down(MouseButton::Left) {
+                    self.press_task(at);
+                }
+                return;
+            }
             _ => {}
         }
         let r = self.areas.menu;

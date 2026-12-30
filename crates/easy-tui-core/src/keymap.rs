@@ -180,6 +180,7 @@ actions! {
         FocusSidebar "focus_sidebar" ["S"] "Боковая панель: каталоги, Pinned, Disks";
         FocusClipboard "focus_clipboard" ["c"] "Окно Clipboard: фокус, затем скрыть";
         FocusProcesses "focus_processes" ["P"] "Окно Processes";
+        SpeedLimit "speed_limit" ["L"] "Лимит скорости копирования";
         ToggleRunner "toggle_runner" ["`"] "Встроенный терминал";
         ZoomRunner "zoom_runner" ["Z"] "Терминал на весь экран и обратно";
         LeaveRunner "leave_runner" ["ctrl+]", "f12"] "Вернуться из терминала в easy-tui";
@@ -272,6 +273,7 @@ fn aliases(a: Action) -> &'static str {
         FocusSidebar => "диски закладки избранное disks bookmarks favorites",
         FocusClipboard => "буфер обмена",
         FocusProcesses => "операции задачи прогресс очередь tasks jobs queue progress",
+        SpeedLimit => "пауза ограничить медленнее быстрее pause slow bandwidth throttle speed",
         ToggleRunner => "консоль оболочка командная строка shell console bash powershell",
         ZoomPreview => "просмотр увеличить развернуть view maximize",
         PreviewWider | PreviewNarrower => "просмотр размер ширина resize width",

@@ -2,6 +2,7 @@
 //!
 //! Файл сначала пишется во временный сосед, затем атомарно встаёт на место: обрыв или
 //! нехватка места не портят файл, который собирались заменить.
+use crate::flow::Flow;
 use crate::trf;
 use crate::clash::{Choice, Plan};
 use crate::undo::{self, Step};
@@ -12,7 +13,8 @@ use std::ffi::OsStr;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 pub struct Progress {
@@ -20,6 +22,13 @@ pub struct Progress {
     pub total: AtomicU64,
     /// Сколько файлов пропущено по выбору пользователя.
     pub kept: AtomicU64,
+    /// Прогресс измеряется байтами, а не объектами или процентами.
+    pub bytes: AtomicBool,
+    pub files: AtomicU64,
+    pub files_total: AtomicU64,
+    /// Файл, который копируется сейчас.
+    pub current: Mutex<String>,
+    pub flow: Arc<Flow>,
 }
 
 pub struct Ctx<'a> {
@@ -44,11 +53,9 @@ pub enum Conflict {
 pub const CANCELLED: &str = "cancelled";
 
 impl Ctx<'_> {
-    fn check(&self) -> Result<()> {
-        if self.cancel.is_cancelled() {
-            bail!(CANCELLED);
-        }
-        Ok(())
+    /// Стоит на паузе, если её попросили; ошибка — операцию отменили.
+    pub(crate) fn check(&self) -> Result<()> {
+        self.progress.flow.wait(self.cancel)
     }
     fn add(&self, n: u64) {
         self.progress.done.fetch_add(n, Relaxed);
@@ -82,19 +89,40 @@ fn same_device(a: &Path, b: &Path) -> bool {
         (Ok(x), Ok(y)) if x.components().next() == y.components().next())
 }
 
-/// Объём работы: байты файлов плюс единица за каждый объект (чтобы пустые файлы двигали полосу).
-fn weigh(p: &Path, ctx: &Ctx) -> Result<u64> {
+/// Объём работы: байты файлов плюс единица за каждый объект (чтобы пустые файлы двигали полосу), и число файлов.
+fn weigh(p: &Path, ctx: &Ctx) -> Result<(u64, u64)> {
     ctx.check()?;
     let m = fs::symlink_metadata(p).with_context(|| label(p))?;
-    let mut n = 1;
-    if m.is_dir() {
-        for e in fs::read_dir(p).into_iter().flatten().flatten() {
-            n += weigh(&e.path(), ctx)?;
-        }
-    } else if m.is_file() {
-        n += m.len();
+    if !m.is_dir() {
+        return Ok((1 + if m.is_file() { m.len() } else { 0 }, 1));
     }
-    Ok(n)
+    let (mut n, mut files) = (1, 0);
+    for e in fs::read_dir(p).into_iter().flatten().flatten() {
+        let x = weigh(&e.path(), ctx)?;
+        n += x.0;
+        files += x.1;
+    }
+    Ok((n, files))
+}
+
+/// Считает всю работу заранее, чтобы показывать прогресс в байтах.
+fn weigh_all<'a>(items: impl Iterator<Item = &'a PathBuf>, ctx: &Ctx) -> Result<()> {
+    let (mut total, mut files) = (0, 0);
+    for p in items {
+        match weigh(p, ctx) {
+            Ok(x) => {
+                total += x.0;
+                files += x.1;
+            }
+            Err(e) if ctx.cancel.is_cancelled() => return Err(e),
+            Err(_) => {} // сообщит сам перенос
+        }
+    }
+    let p = ctx.progress;
+    p.files_total.store(files, Relaxed);
+    p.bytes.store(true, Relaxed);
+    p.total.store(total, Relaxed);
+    Ok(())
 }
 
 fn copy_meta(m: &Metadata, to: &Path) {
@@ -133,6 +161,7 @@ fn copy_leaf(src: &Path, dst: &Path, ctx: &Ctx, verify: bool) -> Result<()> {
     ctx.check()?;
     let meta = fs::symlink_metadata(src).with_context(|| label(src))?;
     let dir = dst.parent().unwrap_or(Path::new("."));
+    *ctx.progress.current.lock().unwrap() = src.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     if meta.file_type().is_symlink() {
         let tmp = unique_path(dir, OsStr::new(&temp_name()), true);
         make_link(&fs::read_link(src)?, &tmp, src).with_context(|| label(dst))?;
@@ -140,6 +169,7 @@ fn copy_leaf(src: &Path, dst: &Path, ctx: &Ctx, verify: bool) -> Result<()> {
         fs::rename(&tmp, dst).with_context(|| label(dst))?;
         guard.1 = true;
         ctx.add(1);
+        ctx.progress.files.fetch_add(1, Relaxed);
         return Ok(());
     }
     if !meta.is_file() {
@@ -153,7 +183,8 @@ fn copy_leaf(src: &Path, dst: &Path, ctx: &Ctx, verify: bool) -> Result<()> {
     let mut written = 0u64;
     loop {
         ctx.check()?;
-        let n = match from.read(&mut buf) {
+        let part = ctx.progress.flow.chunk(buf.len());
+        let n = match from.read(&mut buf[..part]) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -162,6 +193,7 @@ fn copy_leaf(src: &Path, dst: &Path, ctx: &Ctx, verify: bool) -> Result<()> {
         to.write_all(&buf[..n]).with_context(|| label(dst))?;
         written += n as u64;
         ctx.add(n as u64);
+        ctx.progress.flow.passed(n as u64, ctx.cancel)?;
     }
     if verify {
         to.sync_all().with_context(|| label(dst))?;
@@ -180,6 +212,7 @@ fn copy_leaf(src: &Path, dst: &Path, ctx: &Ctx, verify: bool) -> Result<()> {
     fs::rename(&tmp, dst).with_context(|| label(dst))?;
     guard.1 = true;
     ctx.add(1);
+    ctx.progress.files.fetch_add(1, Relaxed);
     Ok(())
 }
 
@@ -189,17 +222,19 @@ fn temp_name() -> String {
 }
 
 fn same_content(a: &Path, b: &Path, ctx: &Ctx) -> Result<bool> {
-    equal(a, b, ctx.cancel)
+    equal_by(a, b, || ctx.check())
 }
 
 /// Совпадает ли содержимое файлов.
 pub fn equal(a: &Path, b: &Path, cancel: &CancellationToken) -> Result<bool> {
+    equal_by(a, b, || if cancel.is_cancelled() { bail!(CANCELLED) } else { Ok(()) })
+}
+
+fn equal_by(a: &Path, b: &Path, step: impl Fn() -> Result<()>) -> Result<bool> {
     let (mut a, mut b) = (File::open(a)?, File::open(b)?);
     let (mut x, mut y) = (Vec::new(), Vec::new());
     loop {
-        if cancel.is_cancelled() {
-            bail!(CANCELLED);
-        }
+        step()?;
         x.clear();
         y.clear();
         (&mut a).take(1 << 18).read_to_end(&mut x)?;
@@ -302,7 +337,9 @@ fn taken(src: &Path, dst: &Path, ctx: &Ctx) -> Option<Choice> {
 
 fn skip(src: &Path, ctx: &Ctx) -> Result<()> {
     ctx.progress.kept.fetch_add(1, Relaxed);
-    ctx.add(weigh(src, ctx)?);
+    let (n, files) = weigh(src, ctx)?;
+    ctx.add(n);
+    ctx.progress.files.fetch_add(files, Relaxed);
     Ok(())
 }
 
@@ -321,15 +358,7 @@ pub fn paste(items: &[PathBuf], dest: &Path, cut: bool, policy: Conflict, ctx: &
     if by_rename {
         ctx.progress.total.store(items.len() as u64, Relaxed);
     } else {
-        let mut total = 0;
-        for p in items {
-            match weigh(p, ctx) {
-                Ok(n) => total += n,
-                Err(e) if ctx.cancel.is_cancelled() => return Err(e),
-                Err(_) => {} // сообщит сам перенос
-            }
-        }
-        ctx.progress.total.store(total, Relaxed);
+        weigh_all(items.iter(), ctx)?;
     }
     let real_dest = fs::canonicalize(dest).with_context(|| label(dest))?;
     let mut out = Vec::new();
@@ -400,15 +429,7 @@ pub(crate) fn move_to(src: &Path, dst: &Path, ctx: &Ctx) -> Result<()> {
 
 /// Копирует пары «откуда, куда» с заменой: синхронизация папок.
 pub fn copy_pairs(pairs: &[(PathBuf, PathBuf)], ctx: &Ctx) -> Result<Vec<PathBuf>> {
-    let mut total = 0;
-    for (src, _) in pairs {
-        match weigh(src, ctx) {
-            Ok(n) => total += n,
-            Err(e) if ctx.cancel.is_cancelled() => return Err(e),
-            Err(_) => {}
-        }
-    }
-    ctx.progress.total.store(total, Relaxed);
+    weigh_all(pairs.iter().map(|p| &p.0), ctx)?;
     let mut errs = Vec::new();
     for (src, dst) in pairs {
         transfer(src, dst, false, false, ctx, &mut errs)?;

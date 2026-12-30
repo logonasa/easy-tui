@@ -49,7 +49,7 @@ pub fn run(steps: Vec<Step>, ctx: &Ctx) -> Result<Vec<PathBuf>> {
     ctx.progress.total.store(steps.len() as u64, std::sync::atomic::Ordering::Relaxed);
     let (mut out, mut errs, mut left) = (vec![], vec![], vec![]);
     for s in steps.into_iter().rev() {
-        let r = if ctx.cancel.is_cancelled() { Err(anyhow::anyhow!(fsops::CANCELLED)) } else { step(&s, ctx) };
+        let r = ctx.check().and_then(|_| step(&s, ctx));
         match r {
             Ok(p) => out.extend(p),
             Err(e) => {

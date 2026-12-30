@@ -7,6 +7,7 @@ pub mod dsstore;
 pub mod dupes;
 pub mod eject;
 pub mod entry;
+pub mod flow;
 pub mod folders;
 pub mod fsops;
 pub mod git;

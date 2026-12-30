@@ -349,3 +349,89 @@ fn choices_for_taken_names() {
         assert!(fs::read_dir(&d.2).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(".part")));
     }
 }
+
+fn copy(m: &mut Manager, item: PathBuf, dest: &Path) -> Arc<Task> {
+    m.submit(Job::Paste { items: vec![item], dest: dest.into(), cut: false, policy: Rename, plan: None })
+}
+fn done(t: &Task) -> u64 {
+    t.progress.done.load(std::sync::atomic::Ordering::Relaxed)
+}
+fn nap(ms: u64) {
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
+#[test]
+fn pause_frees_the_queue_and_resumes() {
+    let d = dirs();
+    let data: Vec<u8> = (0..3_000_000u32).map(|i| (i * 7 / 3) as u8).collect();
+    fs::write(d.1.join("big"), &data).unwrap();
+    put(&d.1.join("small"), "x");
+    let mut m = Manager::new(Options { workers: 1, verify_content: false, seven_zip: None }, |_| {});
+    m.limit_all(4 << 20);
+    let big = copy(&mut m, d.1.join("big"), &d.2);
+    nap(150);
+    m.pause(&big, true);
+    nap(150);
+    let was = done(&big);
+    assert!(big.paused() && was > 0 && was < data.len() as u64);
+    // вторая операция не ждёт ту, что на паузе
+    let small = copy(&mut m, d.1.join("small"), &d.2);
+    assert_eq!(wait(&small), Status::Done);
+    nap(300);
+    assert_eq!(done(&big), was, "на паузе ничего не копируется");
+    // отложенная в очереди сама не начнётся, а отменяется сразу
+    let held = { m.pause(&big, false); copy(&mut m, d.1.join("small"), &d.2) };
+    m.pause(&held, true);
+    m.limit_all(0);
+    assert_eq!(wait(&big), Status::Done);
+    assert_eq!(fs::read(d.2.join("big")).unwrap(), data);
+    assert!(big.elapsed() < Duration::from_millis(1500), "пауза не считается работой");
+    assert_eq!((big.progress.files.load(std::sync::atomic::Ordering::Relaxed), big.in_bytes()), (1, true));
+    nap(100);
+    assert_eq!(held.status(), Status::Queued);
+    m.cancel(&held);
+    assert_eq!(wait(&held), Status::Cancelled);
+}
+
+#[test]
+fn limits_speed_and_cancels_on_pause() {
+    let (d, mut m) = (dirs(), manager());
+    fs::write(d.1.join("f"), vec![1u8; 2 << 20]).unwrap();
+    m.limit_all(2 << 20);
+    let at = Instant::now();
+    assert_eq!(wait(&copy(&mut m, d.1.join("f"), &d.2)), Status::Done);
+    let s = at.elapsed().as_secs_f64();
+    assert!((0.9..2.5).contains(&s), "2 МБ при 2 МБ/с: {s}");
+    let t = copy(&mut m, d.1.join("f"), &d.2);
+    nap(100);
+    m.pause(&t, true);
+    m.cancel(&t);
+    assert_eq!(wait(&t), Status::Cancelled);
+    assert_eq!(ls(&d.2), ["f"], "недописанный файл убран");
+}
+
+#[test]
+fn pauses_archiving() {
+    let (d, mut m) = (dirs(), manager());
+    let Some(_) = archive::find_7z("") else { return };
+    // несжимаемые данные, чтобы 7z было чем заняться
+    let mut x = 88172645463325252u64;
+    let data: Vec<u8> = (0..24_000_000).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect();
+    fs::write(d.1.join("f"), &data).unwrap();
+    let c = Compress { names: vec!["f".into()], dir: d.1.clone(), out_name: "a.7z".into(), format: "7z".into(), level: 9, password: None };
+    let t = m.submit(Job::Compress(c));
+    nap(400);
+    m.pause(&t, true);
+    nap(200);
+    let size = || fs::read_dir(&d.1).unwrap().flatten().map(|e| e.metadata().map_or(0, |m| m.len())).sum::<u64>();
+    let (a, active) = (size(), t.active());
+    nap(700);
+    assert!(active && t.paused(), "архив не должен был успеть");
+    assert_eq!(size(), a);
+    m.pause(&t, false);
+    assert_eq!(wait(&t), Status::Done, "{:?}", t.status());
+    let out = t.results()[0].clone();
+    let e = Extract { archive: out, dest: d.2.clone(), to: ExtractTo::Subdir, overwrite: false, password: None };
+    assert_eq!(wait(&m.submit(Job::Extract(e))), Status::Done);
+    assert!(fs::read(d.2.join("a/f")).unwrap() == data);
+}

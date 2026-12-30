@@ -8,7 +8,7 @@
 #   packaging/build-packages.sh linux windows   только указанное
 #
 # Нужны rustup, curl, python3 и (Debian/Ubuntu): gcc-mingw-w64-x86-64-win32 nsis clang lld
-# dmg собирается отдельно, на маке: packaging/macos/build-dmg.sh
+# dmg собирается отдельно, на маке или в образе Docker: packaging/macos/build-dmg.sh
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)

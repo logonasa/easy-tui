@@ -94,6 +94,7 @@ const LABELS: &[(&str, &str)] = &[
     ("Боковая панель: каталоги, Pinned, Disks", "Sidebar: folders, Pinned, Disks"),
     ("Окно Clipboard: фокус, затем скрыть", "Clipboard window: focus, then hide"),
     ("Окно Processes", "Processes window"),
+    ("Лимит скорости копирования", "Copy speed limit"),
     ("Встроенный терминал", "Built-in terminal"),
     ("Терминал на весь экран и обратно", "Toggle full-screen terminal"),
     ("Вернуться из терминала в easy-tui", "Return from the terminal to easy-tui"),

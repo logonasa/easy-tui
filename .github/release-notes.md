@@ -1,11 +1,11 @@
 A terminal file manager with previews, panels and background operations. English and Russian interface.
 
-## What's new in 0.8.0
+## What's new in 0.9.0
 
-- **Pasting no longer overwrites silently.** `Ctrl+V` shows all taken names in one list, with sizes and which file is newer. For each one choose replace, skip or keep both, or press `a` to apply the choice to all.
-- **Trash inside the program (`g t`).** See where each file came from and when it was deleted, put it back, look into deleted folders, or empty the trash. On macOS this includes files deleted in Finder.
-- **Edit text right in the preview (`e`).** With undo, syntax colors and mouse selection. If another program changes the file meanwhile, easy-tui asks instead of overwriting it.
-- **Live logs.** A `.log` file opens at its end and new lines appear by themselves, with errors in red and warnings in yellow. Scroll up to pause.
+- **Pause any operation.** Press `Space` in the Processes window or click the button. While one operation is paused, the next one in the queue starts.
+- **Speed limit (`L`).** Choose 1, 5 or 20 MB/s or type your own, for everything including cloud uploads or for a single copy.
+- **Operation details (`Enter`).** A large window with a speed graph, the current file, the number of files and the time left.
+- **Notifications.** When an operation longer than 10 seconds ends while you are in another window, your system tells you. Change the time or turn it off with `notify_after` in the settings.
 
 ## Downloads
 
@@ -42,12 +42,12 @@ To start: `easy-tui`. To update: download the new file and repeat the first comm
 
 ---
 
-## Что нового в 0.8.0
+## Что нового в 0.9.0
 
-- **Вставка больше ничего не затирает молча.** `Ctrl+V` показывает все совпавшие имена одним списком: размеры и какой файл новее. Для каждого можно выбрать «заменить», «пропустить» или «оставить оба», а `a` ставит всем так же.
-- **Корзина внутри программы (`g t`).** Видно, откуда файл и когда удалён. Его можно вернуть, заглянуть в удалённую папку или очистить корзину. На macOS работает и для файлов, удалённых в Finder.
-- **Правка текста прямо в превью (`e`).** С отменой, подсветкой и выделением мышью. Если файл тем временем изменила другая программа, easy-tui спросит, а не затрёт её правку.
-- **Живой журнал.** Файл `.log` открывается с конца, новые строки появляются сами, ошибки красные, предупреждения жёлтые. Прокрутите вверх, и журнал замрёт.
+- **Пауза для любой операции.** `Space` в окне Processes или кнопка мышью. Пока одна операция на паузе, начинается следующая из очереди.
+- **Лимит скорости (`L`).** 1, 5, 20 МБ/с или своё значение: для всего сразу, включая выгрузку в облака, или для одного копирования.
+- **Подробности операции (`Enter`).** Большое окно с графиком скорости, текущим файлом, числом файлов и оставшимся временем.
+- **Уведомления.** Если операция шла дольше 10 секунд и закончилась, пока вы в другом окне, система об этом скажет. Время меняет `notify_after` в настройках, там же можно выключить.
 
 ### Установка на Arch Linux, Manjaro, EndeavourOS
 

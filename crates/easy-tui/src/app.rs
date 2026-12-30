@@ -21,6 +21,8 @@ use crate::tools::{self, Tool};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use easy_tui_core::clash::Clash;
 use easy_tui_core::{arcfs, trashcan};
+use crate::notify;
+use crate::tasks_ui::{Limit, Spots};
 use easy_tui_core::archive::{self, Compress, Extract, ExtractTo};
 use easy_tui_core::config::{RunMode, Settings};
 use easy_tui_core::entry::{self, Entry, Sort, SortBy};
@@ -229,6 +231,9 @@ pub enum Modal {
     Archive { path: PathBuf, sel: usize },
     Frequent(Box<Frequent>),
     Diff(Box<Diff>),
+    /// Подробности операции.
+    Task { id: u64, scroll: usize },
+    Limit(Box<Limit>),
     Stores(Box<Stores>),
     Tool(Box<Tool>),
 }
@@ -257,11 +262,17 @@ pub struct Areas {
     /// Файловые панели вместе с превью.
     pub top: Rect,
     pub processes: Rect,
+    pub tasks: Spots,
     pub clipboard: Rect,
     pub runner: Rect,
 }
 
 pub struct App {
+    /// Активно ли окно терминала; `None` — терминал не сообщает.
+    focused: Option<bool>,
+    last_input: Instant,
+    /// С какого времени файлы выгружаются в облака.
+    uploading: Option<Instant>,
     pub set: Settings,
     pub env: Arc<Env>,
     pub pal: Palette,
@@ -518,6 +529,9 @@ impl App {
             keep_session: false,
             saved_session: Session::default(),
             keys_time: None,
+            focused: None,
+            last_input: Instant::now(),
+            uploading: None,
         };
         a.keys_time = crate::commands::keys_time(&a.set.dir);
         for t in &last.tabs {
@@ -1075,6 +1089,7 @@ impl App {
 
     fn on_task(&mut self, t: Arc<Task>) {
         if !t.active() {
+            self.notify_task(&t);
             self.tool_task(&t);
             let tries = self.undoing.iter().position(|u| u.0 == t.id).map(|i| self.undoing.remove(i).1 + 1);
             // принятое из другого окна лежало во временном каталоге, возвращать его некуда
@@ -1128,7 +1143,46 @@ impl App {
 
     // ---- ввод ----
 
+    /// Человек сейчас не смотрит в окно. Терминал, который об этом не сообщает, судим по вводу.
+    fn away(&self) -> bool {
+        self.focused.map_or(self.last_input.elapsed() > Duration::from_secs(30), |f| !f)
+    }
+
+    fn notify_task(&mut self, t: &Task) {
+        let after = self.set.config.notify_after;
+        if after == 0 || t.elapsed() < Duration::from_secs(after) || !self.away() {
+            return;
+        }
+        let up = matches!(t.kind, Kind::Copy | Kind::Move) && t.results().first().is_some_and(|p| self.storage.is_cloud(p));
+        if let Some(n) = notify::about(t, up) {
+            self.raw_out.extend(notify::send(n).unwrap_or_default());
+        }
+    }
+
+    /// Раз в секунду: закончилась ли выгрузка в облака.
+    pub fn watch_uploads(&mut self) {
+        let after = self.set.config.notify_after;
+        let (going, bad) = self.storage.progress();
+        if going > 0 {
+            self.uploading.get_or_insert_with(Instant::now);
+        } else if let Some(t) = self.uploading.take() {
+            if after > 0 && t.elapsed() >= Duration::from_secs(after) && self.storage.busy() && self.away() {
+                let (title, body) = if bad > 0 {
+                    (tr!("easy-tui: выгружено не всё", "easy-tui: some files were not uploaded"), trf!("не выгрузилось файлов: {bad}. Подробности: g s", "files not uploaded: {bad}. Details: g s"))
+                } else {
+                    let time = crate::tasks_ui::lasts(t.elapsed());
+                    (tr!("easy-tui: выгружено в облако", "easy-tui: uploaded to the cloud"), trf!("все файлы на месте, за {time}", "all files are in place, in {time}"))
+                };
+                let title = title.into();
+                self.raw_out.extend(notify::send(notify::Notice { title, body }).unwrap_or_default());
+            }
+        }
+    }
+
     fn on_event(&mut self, e: Event) {
+        if matches!(e, Event::Key(_) | Event::Mouse(_) | Event::Paste(_)) {
+            self.last_input = Instant::now();
+        }
         match e {
             Event::Key(k) if k.kind != KeyEventKind::Release => {
                 if let Some(k) = to_key(&k) {
@@ -1136,6 +1190,8 @@ impl App {
                 }
             }
             Event::Mouse(m) => self.on_mouse(m),
+            Event::FocusGained => self.focused = Some(true),
+            Event::FocusLost => self.focused = Some(false),
             Event::Paste(s) => self.on_paste(&s),
             _ => {}
         }
@@ -1299,35 +1355,7 @@ impl App {
                 if list(&mut self.task_sel, self.tasks.tasks.len()) {
                     return true;
                 }
-                let cur = self.tasks.tasks.get(self.task_sel).cloned();
-                match a {
-                    Action::Open | Action::EnterDir => {
-                        if let Some(t) = cur {
-                            let text = match t.status() {
-                                Status::Failed(e) => e,
-                                _ => trf!("{:.0}%, прошло {} с", "{:.0}%, {} s elapsed", t.ratio() * 100.0, t.elapsed().as_secs()),
-                            };
-                            self.modal = Some(Modal::Text { title: t.title.clone(), text, scroll: 0 });
-                        }
-                    }
-                    Action::Trash => {
-                        if let Some(t) = cur {
-                            if t.active() {
-                                t.cancel.cancel();
-                            } else {
-                                self.tasks.tasks.retain(|x| x.id != t.id);
-                            }
-                        }
-                    }
-                    Action::Delete => self.tasks.clear_finished(),
-                    Action::FocusProcesses => self.processes_big = !self.processes_big,
-                    Action::Cancel => {
-                        self.focus = Focus::Files;
-                        self.processes_big = false;
-                    }
-                    _ => return false,
-                }
-                self.task_sel = self.task_sel.min(self.tasks.tasks.len().saturating_sub(1));
+                return self.task_action(a);
             }
             Focus::Clipboard => {
                 let n = self.clip.as_ref().map_or(0, |c| c.items.len());
@@ -1474,6 +1502,7 @@ impl App {
                 self.focus = Focus::Clipboard;
             }
             Action::FocusProcesses => self.focus = Focus::Processes,
+            Action::SpeedLimit => self.open_limit(None),
             Action::ToggleRunner => self.toggle_runner(),
             Action::ZoomRunner => {
                 self.runner_view = match self.runner_view {
@@ -2092,6 +2121,8 @@ impl App {
             Modal::Help(h) if k.code != Code::Esc => Some(self.help_key(h, raw, k)),
             Modal::Frequent(w) if k.code != Code::Esc => Some(self.frequent_key(w, raw, k)),
             Modal::Diff(d) => Some(self.diff_key(d, k)),
+            Modal::Task { id, scroll } => Some(self.details_key(*id, scroll, k)),
+            Modal::Limit(l) => Some(self.limit_key(l, raw, k)),
             _ => None,
         };
         if let Some(keep) = rest {
@@ -2117,7 +2148,7 @@ impl App {
         let enter = k.code == Code::Enter;
         let mut changed = false;
         match &mut m {
-            Modal::Stores(_) | Modal::Tool(_) | Modal::Help(_) | Modal::Frequent(_) | Modal::Diff(_) => {} // обработано выше
+            Modal::Stores(_) | Modal::Tool(_) | Modal::Help(_) | Modal::Frequent(_) | Modal::Diff(_) | Modal::Task { .. } | Modal::Limit(_) => {} // обработано выше
             Modal::Archive { path, sel } => {
                 let pick = match k.code {
                     Code::Up | Code::Char('k') => {
@@ -2406,7 +2437,7 @@ impl App {
 
     /// Нужна ли частая перерисовка.
     pub fn animating(&self) -> bool {
-        self.tasks.active() > 0
+        self.tasks.tasks.iter().any(|t| t.active() && !t.paused())
             || self.editor.as_ref().is_some_and(|e| e.painting)
             || self.preview_since.elapsed() < Duration::from_millis(400)
             || matches!(&self.modal, Some(Modal::Find(f)) if f.walking)

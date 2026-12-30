@@ -533,6 +533,7 @@ impl Mount {
     fn unzip(&self, inner: &[String], to: &Path, ctx: &Ctx) -> Result<()> {
         let mut z = zip::ZipArchive::new(BufReader::new(File::open(&self.file)?))?;
         for i in 0..z.len() {
+            ctx.check()?;
             let mut f = z.by_index(i)?;
             let raw = f.name()?.into_owned();
             let Some(p) = parts(&raw) else { continue };
@@ -626,7 +627,7 @@ pub fn copy_out(items: &[PathBuf], dest: &Path, policy: Conflict, ctx: &Ctx) -> 
                 bail!("{}", trf!("не удалось достать «{}»: распакуйте архив целиком", "could not get “{}”: extract the whole archive", p.file_name().unwrap_or_default().to_string_lossy()));
             }
             // возвращать во временную папку нечего, поэтому журнал отмены здесь свой
-            let (progress, undo) = (Progress::default(), Mutex::default());
+            let (progress, undo) = (Progress { flow: ctx.progress.flow.clone(), ..Default::default() }, Mutex::default());
             fsops::paste(&v, dest, true, policy, &Ctx { cancel: ctx.cancel, progress: &progress, verify_content: false, undo: &undo, plan: ctx.plan })
         });
         let _ = fs::remove_dir_all(&stage);

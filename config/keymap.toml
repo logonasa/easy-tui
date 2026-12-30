@@ -25,6 +25,7 @@ close_panel        = ["w"]  # Close panel
 focus_sidebar      = ["S"]  # Sidebar: folders, Pinned, Disks
 focus_clipboard    = ["c"]  # Clipboard window: focus, then hide
 focus_processes    = ["P"]  # Processes window
+speed_limit        = ["L"]  # Copy speed limit
 toggle_runner      = ["`"]  # Built-in terminal
 zoom_runner        = ["Z"]  # Toggle full-screen terminal
 leave_runner       = ["ctrl+]", "f12"]  # Return from the terminal to easy-tui

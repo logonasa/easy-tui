@@ -212,9 +212,7 @@ pub fn restore(items: &[PathBuf], to: Option<&Path>, ctx: &Ctx) -> Result<Vec<Pa
     ctx.progress.total.store(items.len() as u64, Relaxed);
     let (mut out, mut errs) = (vec![], vec![]);
     for p in items {
-        if ctx.cancel.is_cancelled() {
-            anyhow::bail!(fsops::CANCELLED);
-        }
+        ctx.check()?;
         let r = item(p).filter(|i| i.real == *p).context(tr!("в корзине уже нет", "no longer in the trash")).and_then(|i| {
             let dir = to.map(Path::to_path_buf).or(i.from.clone()).context(tr!("неизвестно, откуда файл удалён", "it is unknown where the file was deleted from"))?;
             std::fs::create_dir_all(&dir).with_context(|| dir.display().to_string())?;
@@ -302,9 +300,7 @@ pub fn purge(items: &[PathBuf], ctx: &Ctx) -> Result<()> {
     ctx.progress.total.store(items.len() as u64, Relaxed);
     let mut errs = Vec::new();
     for p in items {
-        if ctx.cancel.is_cancelled() {
-            anyhow::bail!(fsops::CANCELLED);
-        }
+        ctx.check()?;
         if let Some(i) = item(p).filter(|i| i.real == *p) {
             let t = system(&i, i.from.clone().unwrap_or_default(), i.name.clone());
             if let Err(e) = ::trash::os_limited::purge_all([t]) {

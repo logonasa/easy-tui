@@ -104,7 +104,7 @@ pub fn run(c: &Change, ctx: &Ctx) -> Result<Vec<PathBuf>> {
     let mut stack: Vec<PathBuf> = c.items.iter().rev().cloned().collect();
     ctx.progress.total.store(stack.len() as u64, Relaxed);
     while let Some(p) = stack.pop() {
-        if ctx.cancel.is_cancelled() {
+        if ctx.check().is_err() {
             break;
         }
         let r = state(&p).and_then(|(old, m)| {

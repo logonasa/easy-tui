@@ -17,7 +17,6 @@ use easy_tui_core::arcfs;
 use easy_tui_core::keymap::Action;
 use easy_tui_core::places::{self, Space};
 use easy_tui_core::storage::{self, How, KINDS};
-use easy_tui_core::tasks::{Kind, Status};
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -29,7 +28,7 @@ use unicode_width::UnicodeWidthStr;
 pub const SPIN: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
 
 /// Рамка со скруглениями; у активной — градиент слева направо.
-fn frame(f: &mut Frame, r: Rect, title: Line<'static>, bottom: Option<Line<'static>>, on: bool, p: &Palette) -> Rect {
+pub fn frame(f: &mut Frame, r: Rect, title: Line<'static>, bottom: Option<Line<'static>>, on: bool, p: &Palette) -> Rect {
     if r.width < 2 || r.height < 2 {
         return Rect::default();
     }
@@ -62,7 +61,7 @@ fn frame(f: &mut Frame, r: Rect, title: Line<'static>, bottom: Option<Line<'stat
     inner
 }
 
-fn title(icon: &str, s: &str, on: bool, p: &Palette) -> Line<'static> {
+pub fn title(icon: &str, s: &str, on: bool, p: &Palette) -> Line<'static> {
     let c = if on { p.yellow } else { p.muted };
     let icon = if icon.is_empty() { String::new() } else { format!("{icon} ") };
     Line::styled(format!(" {icon}{s} "), Style::new().fg(c).add_modifier(Modifier::BOLD))
@@ -151,7 +150,7 @@ fn layout(f: &mut Frame, a: &mut App, main: Rect) {
         let [proc, clip] = Layout::horizontal([Constraint::Min(1), Constraint::Length(clip_w)]).areas(bottom);
         a.areas.processes = proc;
         a.areas.clipboard = clip;
-        processes(f, a, proc);
+        crate::tasks_ui::processes(f, a, proc);
         clipboard(f, a, clip);
     }
 }
@@ -519,83 +518,6 @@ fn reveal(a: &mut App, v: &crate::preview::Preview, h: usize) -> Option<std::ops
     at
 }
 
-fn processes(f: &mut Frame, a: &mut App, r: Rect) {
-    let (p, on) = (a.pal.clone(), a.focus == Focus::Processes);
-    let ts = &a.tasks.tasks;
-    let bottom = Line::styled(format!(" {}/{} ", a.tasks.active(), ts.len()), Style::new().fg(p.fg));
-    let inner = frame(f, r, title(a.icons.pick("\u{f085}", "", ""), "Processes", on, &p), Some(bottom), on, &p);
-    if ts.is_empty() {
-        put(f, inner, 0, Line::styled(tr!(" нет операций", " no operations"), Style::new().fg(p.muted)));
-        return;
-    }
-    let fits = (inner.height as usize / 2).max(1);
-    let off = window(a.task_sel, fits, ts.len());
-    let w = inner.width as usize;
-    for (k, t) in ts.iter().enumerate().skip(off).take(fits) {
-        let row = (k - off) * 2;
-        let sel = k == a.task_sel;
-        let st = t.status();
-        let ascii = a.icons == Icons::Ascii;
-        let (mark, mc) = match &st {
-            Status::Queued => (if ascii { "." } else { "○" }, p.muted),
-            Status::Running => (if ascii { ["|", "/", "-", "\\"][a.anim % 4] } else { SPIN[a.anim % 8] }, p.blue),
-            Status::Done => (if ascii { "+" } else { "✓" }, p.green),
-            Status::Failed(_) => (if ascii { "x" } else { "✗" }, p.red),
-            Status::Cancelled => (if ascii { "-" } else { "⊘" }, p.orange),
-        };
-        let mut info = match &st {
-            Status::Failed(e) => clean(e.lines().next().unwrap_or("")),
-            Status::Cancelled => tr!("отменено", "cancelled").into(),
-            Status::Queued => tr!("в очереди", "queued").into(),
-            Status::Running => {
-                let sp = t.speed().map_or(String::new(), |s| trf!("{}/с", "{}/s", human_size(s as u64)));
-                let eta = t.eta().map_or(String::new(), |d| trf!(" ещё {} с", " {} s left", d.as_secs()));
-                sp + &eta
-            }
-            Status::Done => String::new(),
-        };
-        let icon = a.icons.task(t.kind);
-        let ratio = t.ratio();
-        let pct = format!("{:>4.0}%", ratio * 100.0);
-        let bar = if sel { "▌" } else { " " };
-        let name = clean(&t.title);
-        let room = w.saturating_sub(3 + icon.width() + 2 + pct.width() + 2);
-        let name = if name.width() > room { fit(&name, room) } else { name };
-        let left = room.saturating_sub(name.width() + 1);
-        info = if left > 6 { fit(&info, info.width().min(left)) } else { String::new() };
-        let used = 1 + icon.width() + 1 + name.width() + 1 + mark.width() + 1 + info.width();
-        let ic = match t.kind {
-            Kind::Trash | Kind::Delete => p.red,
-            Kind::Move => p.orange,
-            Kind::Copy => p.blue,
-            _ => p.purple,
-        };
-        put(f, inner, row, Line::from(vec![
-            Span::styled(bar, Style::new().fg(p.fg)),
-            Span::styled(format!("{icon} "), Style::new().fg(ic)),
-            Span::styled(name, Style::new().fg(p.fg)),
-            Span::styled(format!(" {mark} "), Style::new().fg(mc)),
-            Span::styled(info, Style::new().fg(if matches!(st, Status::Failed(_)) { p.red } else { p.muted })),
-            Span::raw(" ".repeat(w.saturating_sub(used + pct.width()))),
-            Span::styled(pct, Style::new().fg(p.fg)),
-        ]));
-        let bw = w.saturating_sub(4);
-        let full = (ratio * bw as f64).round() as usize;
-        let (on_c, off_c) = if ascii { ("#", ".") } else { ("█", "░") };
-        let mut s = vec![Span::styled(format!("{bar}["), Style::new().fg(p.fg))];
-        for x in 0..bw {
-            s.push(if x < full {
-                let c = if matches!(st, Status::Failed(_) | Status::Cancelled) { p.muted } else { lerp(p.progress_grad, x as f32 / bw as f32) };
-                Span::styled(on_c, Style::new().fg(c))
-            } else {
-                Span::styled(off_c, Style::new().fg(p.border))
-            });
-        }
-        s.push(Span::raw("]"));
-        put(f, inner, row + 1, Line::from(s));
-    }
-}
-
 fn clipboard(f: &mut Frame, a: &mut App, r: Rect) {
     if r.width == 0 {
         return;
@@ -757,7 +679,7 @@ fn footer(f: &mut Frame, a: &App, r: Rect) {
             Focus::Files if trashcan::holds(&pn.path) => tr!("папка в корзине · Ctrl+C копировать · ← назад", "a folder in the trash · Ctrl+C copy · ← back"),
             Focus::Files => "",
             Focus::Sidebar => tr!("Enter перейти · F2 извлечь · d открепить · J/K переставить · Esc назад", "Enter open · F2 eject · d unpin · J/K reorder · Esc back"),
-            Focus::Processes => tr!("Enter подробности · d отменить/убрать · D очистить · P развернуть · Esc назад", "Enter details · d cancel/remove · D clear · P expand · Esc back"),
+            Focus::Processes => tr!("Пробел пауза · L лимит · Enter подробно · d отменить · D очистить", "Space pause · L limit · Enter details · d cancel · D clear"),
             Focus::Clipboard => tr!("d убрать · D очистить · c скрыть · Esc назад", "d remove · D clear · c hide · Esc back"),
             Focus::Runner => tr!("клавиши уходят в терминал", "keys go to the terminal"),
         };
@@ -840,6 +762,8 @@ fn modal(f: &mut Frame, a: &mut App, area: Rect) {
         Modal::Help(h) => help(f, a, area, h),
         Modal::Frequent(x) => frequent(f, a, area, x),
         Modal::Diff(d) => crate::diff::draw(f, a, area, d),
+        Modal::Task { id, scroll } => crate::tasks_ui::details(f, a, area, *id, scroll),
+        Modal::Limit(l) => crate::tasks_ui::limits(f, a, area, l),
         Modal::Archive { path, sel } => {
             let n = clean(&path.file_name().unwrap_or_default().to_string_lossy());
             let r = popup(f, area, 56, 5, &n, tr!("Enter — выбрать, Esc — отмена", "Enter to select, Esc to cancel"), &p);

@@ -15,6 +15,7 @@ mod editor;
 mod icons;
 mod live;
 mod markdown;
+mod notify;
 mod opener;
 mod panel;
 mod paste;
@@ -26,6 +27,7 @@ mod stores;
 mod sysclip;
 mod textsel;
 mod trash;
+mod tasks_ui;
 mod tools;
 mod tools_ui;
 #[cfg(unix)]
@@ -40,7 +42,7 @@ use easy_tui_core::{lang, tr, trf};
 use anyhow::{bail, Context, Result};
 use app::{App, Msg, Suspend};
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, KeyboardEnhancementFlags,
+    self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange, EnableMouseCapture, KeyboardEnhancementFlags,
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
@@ -187,6 +189,8 @@ pub static TTY: Mutex<()> = Mutex::new(());
 static DND: AtomicBool = AtomicBool::new(false);
 static ENTERED: AtomicBool = AtomicBool::new(false);
 static MOUSE: AtomicBool = AtomicBool::new(false);
+/// Терминал просят сообщать, активно ли окно. Не раньше, чем он ответит на вопросы о картинках.
+static WATCH_FOCUS: AtomicBool = AtomicBool::new(false);
 
 fn enter() -> io::Result<()> {
     ENTERED.store(true, Ordering::Relaxed);
@@ -196,6 +200,9 @@ fn enter() -> io::Result<()> {
     execute!(o, style::Print("\x1b[22;0t"), terminal::SetTitle("easy-tui"), EnterAlternateScreen, EnableBracketedPaste)?;
     if MOUSE.load(Ordering::Relaxed) {
         execute!(o, EnableMouseCapture)?;
+    }
+    if WATCH_FOCUS.load(Ordering::Relaxed) {
+        execute!(o, EnableFocusChange)?;
     }
     if KITTY_KEYS.load(Ordering::Relaxed) {
         execute!(o, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))?;
@@ -224,6 +231,9 @@ fn leave() {
     }
     if MOUSE.load(Ordering::Relaxed) {
         let _ = execute!(o, DisableMouseCapture);
+    }
+    if WATCH_FOCUS.load(Ordering::Relaxed) {
+        let _ = execute!(o, DisableFocusChange);
     }
     let _ = execute!(o, DisableBracketedPaste, LeaveAlternateScreen, cursor::Show, style::Print("\x1b[23;0t"));
     let _ = terminal::disable_raw_mode();
@@ -406,6 +416,8 @@ fn run(args: Args) -> Result<()> {
         picker: picker(&set.config.graphics),
         cfg: set.config.clone(),
     };
+    WATCH_FOCUS.store(true, Ordering::Relaxed);
+    execute!(io::stdout(), EnableFocusChange)?;
     let mut term = ratatui::Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let gate = spawn_input(tx.clone());
@@ -464,6 +476,7 @@ async fn main_loop(app: &mut App, term: &mut Term, rx: &mut tokio::sync::mpsc::U
     let only_256 = theme::only_256();
     loop {
         app.take_dirty();
+        app.sample_speed();
         // Sixel и iTerm2 рисуют поверх ячеек: сменившуюся картинку стирает только полная очистка
         let now = app.visible_image();
         if image != now && image.is_some() && app.image_needs_clear() {
@@ -534,6 +547,7 @@ async fn main_loop(app: &mut App, term: &mut Term, rx: &mut tokio::sync::mpsc::U
             last_poll = Instant::now();
             polls += 1;
             app.poll_stores();
+            app.watch_uploads();
             app.poll_log();
             let disks = std::mem::take(&mut app.want_disks) || polls.is_multiple_of(10);
             app.poll(disks);

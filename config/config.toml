@@ -28,6 +28,7 @@ git_status = true            # branch and changed files in git repositories
 
 workers = 2                  # file operations at the same time
 verify_content = false       # when moving between disks compare contents, not only sizes
+notify_after = 10            # notify about operations longer than this many seconds if the window is not active; 0 = never
 
 preview_text_kb = 256
 preview_line_numbers = true

@@ -12,6 +12,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -450,6 +451,11 @@ pub fn refuses_files(dir: &Path) -> Option<&'static str> {
     })
 }
 
+fn apply_limit(rc: &Rc, rate: u64) {
+    let v = if rate == 0 { "off".to_string() } else { format!("{rate}B") };
+    let _ = rc.call("core/bwlimit", json!({"rate": v}), Duration::from_secs(5));
+}
+
 /// Застрявшие файлы из ответа `vfs/queue`.
 fn stuck(j: &Value) -> Vec<String> {
     let list = j["queue"].as_array().into_iter().flatten();
@@ -467,6 +473,8 @@ pub struct Storage {
     /// Вид и место подключённых хранилищ; спрашивать их можно долго.
     sizes: Mutex<BTreeMap<PathBuf, Size>>,
     measuring: Mutex<()>,
+    /// Лимит скорости для всех облаков, 0 — нет.
+    limit: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -560,7 +568,7 @@ fn args(v: &[&str]) -> Vec<String> {
 
 impl Storage {
     pub fn new(config_dir: &Path, bin: &str) -> Storage {
-        Storage { file: config_dir.join("storage.toml"), bin: bin.into(), daemon: Default::default(), maker: Default::default(), mounts: Default::default(), sizes: Default::default(), measuring: Default::default() }
+        Storage { file: config_dir.join("storage.toml"), bin: bin.into(), daemon: Default::default(), maker: Default::default(), mounts: Default::default(), sizes: Default::default(), measuring: Default::default(), limit: AtomicU64::new(0) }
     }
 
     pub fn rclone(&self) -> Res<PathBuf> {
@@ -588,6 +596,7 @@ impl Storage {
         let n = Daemon::start(&bin)?;
         let rc = n.rc();
         *d = Some(n);
+        apply_limit(&rc, self.limit.load(Relaxed));
         Ok(rc)
     }
 
@@ -906,6 +915,28 @@ impl Storage {
         self.mounts.lock().unwrap().values().map(|m| m.uploads).sum()
     }
 
+    /// Сколько файлов ещё выгружается и сколько не получается выгрузить.
+    pub fn progress(&self) -> (u64, u64) {
+        self.mounts.lock().unwrap().values().fold((0, 0), |(going, bad), m| {
+            let stuck = m.stuck.len() as u64;
+            (going + m.uploads.saturating_sub(stuck), bad + m.failed.max(stuck))
+        })
+    }
+
+    /// Путь внутри облака, куда файлы ещё выгружаются после копирования.
+    pub fn is_cloud(&self, p: &Path) -> bool {
+        self.mounts.lock().unwrap().values().any(|m| p.starts_with(&m.dir))
+    }
+
+    /// Лимит скорости обмена со всеми облаками, байт в секунду. Вызывать не из потока интерфейса.
+    pub fn set_limit(&self, rate: u64) {
+        self.limit.store(rate, Relaxed);
+        let rc = self.daemon.lock().unwrap().as_ref().map(|d| d.rc());
+        if let Some(rc) = rc {
+            apply_limit(&rc, self.limit.load(Relaxed));
+        }
+    }
+
     pub fn busy(&self) -> bool {
         !self.mounts.lock().unwrap().is_empty()
     }
@@ -1063,6 +1094,23 @@ mod tests {
         ]});
         assert_eq!(stuck(&j), [".DS_Store"]);
         assert!(stuck(&Value::Null).is_empty() && refuses_files(Path::new("/x")).is_none());
+    }
+
+    #[test]
+    fn limit_reaches_rclone() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Storage::new(d.path(), "");
+        if s.rclone().is_err() {
+            return;
+        }
+        let now = |s: &Storage| s.rc().unwrap().call("core/bwlimit", json!({}), Duration::from_secs(5)).unwrap()["bytesPerSecond"].as_i64();
+        s.set_limit(5 << 20); // rclone ещё не запущен
+        assert_eq!(now(&s), Some(5 << 20));
+        s.set_limit(1_500_000);
+        assert_eq!(now(&s), Some(1_500_000));
+        s.set_limit(0);
+        assert_eq!(now(&s), Some(-1));
+        s.shutdown();
     }
 
     #[test]

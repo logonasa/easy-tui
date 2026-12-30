@@ -2,12 +2,14 @@
 use crate::archive::{self, Compress, Extract};
 use crate::fsops::{self, Conflict, Ctx, Progress};
 use crate::clash::Plan;
+use crate::flow::{Flow, Throttle};
 use crate::undo::{self, Step};
 use crate::{arcfs, tr, trashcan, CancellationToken};
 use anyhow::{Context, Result};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub enum Job {
@@ -94,23 +96,45 @@ impl Task {
         }
         (self.progress.done.load(Relaxed) as f64 / t as f64).min(1.0)
     }
+    /// Время работы без пауз.
     pub fn elapsed(&self) -> Duration {
         let s = self.state.lock().unwrap();
-        match (s.started, s.finished) {
+        let all = match (s.started, s.finished) {
             (Some(a), Some(b)) => b - a,
             (Some(a), None) => a.elapsed(),
-            _ => Duration::ZERO,
-        }
+            _ => return Duration::ZERO,
+        };
+        all.saturating_sub(self.flow().rested())
     }
-    /// Байт в секунду — только для копирования, где прогресс измеряется байтами.
-    pub fn speed(&self) -> Option<f64> {
+    pub fn flow(&self) -> &Flow {
+        &self.progress.flow
+    }
+    pub fn paused(&self) -> bool {
+        self.active() && self.flow().paused()
+    }
+    /// Прогресс в байтах: есть скорость и действует лимит.
+    pub fn in_bytes(&self) -> bool {
+        self.progress.bytes.load(Relaxed)
+    }
+    /// Байт в секунду: сейчас, а у законченной операции в среднем.
+    pub fn speed(&self) -> Option<u64> {
+        if !self.in_bytes() {
+            return None;
+        }
         let secs = self.elapsed().as_secs_f64();
-        (self.kind == Kind::Copy && secs > 0.2).then(|| self.progress.done.load(Relaxed) as f64 / secs)
+        let mean = || (secs > 0.2).then(|| (self.progress.done.load(Relaxed) as f64 / secs) as u64);
+        if self.active() { self.flow().speed().or_else(mean) } else { mean() }
     }
     pub fn eta(&self) -> Option<Duration> {
+        if self.status() != Status::Running {
+            return None;
+        }
+        let (done, total) = (self.progress.done.load(Relaxed), self.progress.total.load(Relaxed));
+        if let Some(v) = self.speed() {
+            return (v > 0 && total > done).then(|| Duration::from_secs((total - done) / v));
+        }
         let r = self.ratio();
-        (self.status() == Status::Running && r > 0.01)
-            .then(|| Duration::from_secs_f64(self.elapsed().as_secs_f64() * (1.0 - r) / r))
+        (r > 0.01).then(|| Duration::from_secs_f64(self.elapsed().as_secs_f64() * (1.0 - r) / r))
     }
 }
 
@@ -122,8 +146,74 @@ pub struct Options {
 
 pub struct Manager {
     pub tasks: Vec<Arc<Task>>,
-    tx: mpsc::Sender<(Job, Arc<Task>)>,
+    /// Общий лимит скорости.
+    pub limit: Arc<Throttle>,
+    pool: Arc<Pool>,
     next: u64,
+}
+
+struct Pool {
+    opts: Options,
+    /// Вызывается из рабочего потока, когда задача началась и когда закончилась.
+    notify: Box<dyn Fn(Arc<Task>) + Send + Sync>,
+    inner: Mutex<Inner>,
+}
+
+#[derive(Default)]
+struct Inner {
+    queue: VecDeque<(Job, Arc<Task>)>,
+    running: Vec<Arc<Task>>,
+}
+
+impl Pool {
+    /// Запускает из очереди всё, чему хватает места. Операция на паузе места не занимает.
+    fn pump(self: &Arc<Self>) {
+        let mut x = self.inner.lock().unwrap();
+        loop {
+            let busy = x.running.iter().filter(|t| !t.flow().paused() || t.cancel.is_cancelled()).count();
+            let free = busy < self.opts.workers.max(1);
+            // отменённая не ждёт очереди: ей нечего делать
+            let ready = |t: &Task| t.cancel.is_cancelled() || free && !t.flow().paused();
+            let Some(i) = x.queue.iter().position(|q| ready(&q.1)) else { return };
+            let Some((job, task)) = x.queue.remove(i) else { return };
+            x.running.push(task.clone());
+            let pool = self.clone();
+            std::thread::spawn(move || {
+                pool.work(job, &task);
+                pool.inner.lock().unwrap().running.retain(|t| t.id != task.id);
+                pool.pump();
+            });
+        }
+    }
+
+    fn work(&self, job: Job, task: &Arc<Task>) {
+        if !task.cancel.is_cancelled() {
+            {
+                let mut s = task.state.lock().unwrap();
+                s.status = Status::Running;
+                s.started = Some(Instant::now());
+            }
+            (self.notify)(task.clone());
+        }
+        // паника в одной операции не должна остановить остальные
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(job, task, &self.opts)))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("{}", tr!("внутренняя ошибка операции", "internal error in the operation"))));
+        {
+            let mut s = task.state.lock().unwrap();
+            s.finished = Some(Instant::now());
+            s.status = match r {
+                Ok(v) => {
+                    s.results = v;
+                    Status::Done
+                }
+                Err(_) if task.cancel.is_cancelled() => Status::Cancelled,
+                Err(e) => Status::Failed(format!("{e:#}")),
+            };
+        }
+        // время после конца паузой не считается
+        task.flow().pause(false);
+        (self.notify)(task.clone());
+    }
 }
 
 fn title(items: &[PathBuf]) -> String {
@@ -145,41 +235,26 @@ fn trash_title(v: &[PathBuf]) -> String {
 impl Manager {
     /// `notify` вызывается из рабочего потока, когда задача началась и когда закончилась.
     pub fn new(opts: Options, notify: impl Fn(Arc<Task>) + Send + Sync + 'static) -> Self {
-        let (tx, rx) = mpsc::channel::<(Job, Arc<Task>)>();
-        let rx = Arc::new(Mutex::new(rx));
-        let opts = Arc::new(opts);
-        let notify = Arc::new(notify);
-        for _ in 0..opts.workers.max(1) {
-            let (rx, opts, notify) = (rx.clone(), opts.clone(), notify.clone());
-            std::thread::spawn(move || loop {
-                let Ok((job, task)) = rx.lock().unwrap().recv() else { return };
-                if !task.cancel.is_cancelled() {
-                    {
-                        let mut s = task.state.lock().unwrap();
-                        s.status = Status::Running;
-                        s.started = Some(Instant::now());
-                    }
-                    notify(task.clone());
-                }
-                // паника в одной операции не должна оставить очередь без рабочего потока
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(job, &task, &opts)))
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("{}", tr!("внутренняя ошибка операции", "internal error in the operation"))));
-                {
-                    let mut s = task.state.lock().unwrap();
-                    s.finished = Some(Instant::now());
-                    s.status = match r {
-                        Ok(v) => {
-                            s.results = v;
-                            Status::Done
-                        }
-                        Err(_) if task.cancel.is_cancelled() => Status::Cancelled,
-                        Err(e) => Status::Failed(format!("{e:#}")),
-                    };
-                }
-                notify(task);
-            });
+        let pool = Arc::new(Pool { opts, notify: Box::new(notify), inner: Default::default() });
+        Manager { tasks: Vec::new(), limit: Default::default(), pool, next: 1 }
+    }
+
+    pub fn pause(&self, t: &Task, on: bool) {
+        if t.active() {
+            t.flow().pause(on);
         }
-        Manager { tasks: Vec::new(), tx, next: 1 }
+        self.pool.pump();
+    }
+
+    pub fn cancel(&self, t: &Task) {
+        t.cancel.cancel();
+        self.pool.pump();
+    }
+
+    /// Лимит для всех операций; свои лимиты сбрасываются.
+    pub fn limit_all(&self, rate: u64) {
+        self.limit.set(rate);
+        self.tasks.iter().for_each(|t| t.flow().set_limit(None));
     }
 
     pub fn submit(&mut self, job: Job) -> Arc<Task> {
@@ -204,7 +279,7 @@ impl Manager {
             id: self.next,
             kind,
             title,
-            progress: Progress::default(),
+            progress: Progress { flow: Arc::new(Flow::new(self.limit.clone())), ..Default::default() },
             cancel: CancellationToken::new(),
             archive,
             state: Mutex::new(State { status: Status::Queued, started: None, finished: None, results: vec![] }),
@@ -212,7 +287,8 @@ impl Manager {
         });
         self.next += 1;
         self.tasks.push(task.clone());
-        let _ = self.tx.send((job, task.clone()));
+        self.pool.inner.lock().unwrap().queue.push_back((job, task.clone()));
+        self.pool.pump();
         task
     }
 
@@ -229,6 +305,7 @@ impl Manager {
         for t in &self.tasks {
             t.cancel.cancel();
         }
+        self.pool.pump();
         let start = Instant::now();
         while self.active() > 0 && start.elapsed() < timeout {
             std::thread::sleep(Duration::from_millis(10));
@@ -238,9 +315,7 @@ impl Manager {
 
 fn run(job: Job, task: &Task, o: &Options) -> Result<Vec<PathBuf>> {
     let ctx = Ctx { cancel: &task.cancel, progress: &task.progress, verify_content: o.verify_content, undo: &task.undo, plan: None };
-    if task.cancel.is_cancelled() {
-        anyhow::bail!(fsops::CANCELLED);
-    }
+    ctx.check()?;
     let seven = || -> Result<&Path> {
         o.seven_zip.as_deref().context(tr!("7-Zip не найден: установите 7zz, 7z или 7za (см. easy-tui --check)", "7-Zip not found: install 7zz, 7z or 7za (see easy-tui --check)"))
     };

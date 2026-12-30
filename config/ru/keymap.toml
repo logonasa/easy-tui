@@ -25,6 +25,7 @@ close_panel        = ["w"]  # Закрыть панель
 focus_sidebar      = ["S"]  # Боковая панель: каталоги, Pinned, Disks
 focus_clipboard    = ["c"]  # Окно Clipboard: фокус, затем скрыть
 focus_processes    = ["P"]  # Окно Processes
+speed_limit        = ["L"]  # Лимит скорости копирования
 toggle_runner      = ["`"]  # Встроенный терминал
 zoom_runner        = ["Z"]  # Терминал на весь экран и обратно
 leave_runner       = ["ctrl+]", "f12"]  # Вернуться из терминала в easy-tui

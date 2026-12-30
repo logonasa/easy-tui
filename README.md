@@ -17,7 +17,7 @@ A terminal file manager written in Rust: rich previews, several panels, backgrou
 - **Quick edits** in the preview, and log files that update as they grow.
 - **Trash as a folder:** see where each file came from and put it back.
 - **Panels:** as many as fit, with a sidebar for pinned folders and disks.
-- **Background operations:** copying, moving and archiving with progress, speed and cancelling.
+- **Background operations:** copying, moving and archiving with progress, a speed graph, pause, speed limit and cancelling. You get a notification when a long one ends.
 - **Search:** by file name and, live as you type, inside files.
 - **Storage:** S3 and MinIO, SMB, NFS, SFTP, FTP, WebDAV, Google Drive, OneDrive, Dropbox and more.
 - **Archives as folders:** look inside and copy out single files without extracting everything.
@@ -60,7 +60,7 @@ cargo install --locked --path crates/easy-tui
 easy-tui --check      # shows which tools were found and what your terminal supports
 ```
 
-To build the packages: `packaging/build-packages.sh` on Linux x86_64 (Linux, Windows, FreeBSD) and `packaging/macos/build-dmg.sh all` on a Mac. The requirements are listed at the top of each script.
+To build the packages: `packaging/build-packages.sh` on Linux x86_64 (Linux, Windows, FreeBSD) and `packaging/macos/build-dmg.sh all` on a Mac, or on Linux in the Docker image from `packaging/macos/linux`. The requirements are listed at the top of each script.
 
 ## Optional tools
 
@@ -104,6 +104,7 @@ Icons need a [Nerd Font](https://www.nerdfonts.com) selected in your terminal. W
 | `g h` `g d` `g c` `g Space` `g g` `G` | home, downloads, configuration, go to a path, top, bottom |
 | `Enter` on an archive | open it as a folder, extract it or open it in another app; `→` opens it right away |
 | `A` `E` | compress, extract |
+| `L` | speed limit for copying and cloud uploads |
 | `u` | undo the last move, rename, move to trash or permission change |
 | `i u` `i d` `i c` `i s` `i p` `i f` | disk usage, duplicate files, checksums, sync, permissions, compare |
 | `` ` ``, `Ctrl+]` or `F12` | built-in terminal, return from it |
@@ -111,7 +112,16 @@ Icons need a [Nerd Font](https://www.nerdfonts.com) selected in your terminal. W
 | `+` `-` | wider or narrower preview; you can also drag its border with the mouse |
 | `z` | full-screen preview: `↑` `↓` scroll, `←` `→` switch files, `Esc` goes back |
 
-In the side windows the same keys act on the window itself: in Processes `d` cancels or removes a task, `D` clears finished ones and `Enter` shows the error; in Clipboard `d` removes an item; in Pinned `J`/`K` change the order.
+In the side windows the same keys act on the window itself: in Processes `Space` pauses and resumes, `L` limits the speed, `Enter` opens the details with a speed graph or the error, `d` cancels or removes a task and `D` clears finished ones; in Clipboard `d` removes an item; in Pinned `J`/`K` change the order.
+
+### Pause, speed limit and notifications
+
+Press `P` to go to the Processes window. The selected operation has buttons for the keyboard and the mouse: `Space` pauses it, `L` sets a limit, `d` cancels it.
+
+- A paused operation lets the next one in the queue start.
+- The limit applies to everything, cloud uploads included, or to one operation if you clear the checkbox. It lasts until you close easy-tui.
+- Archiving can be paused but not limited. Uploads to a cloud can be limited but not paused.
+- When an operation longer than 10 seconds ends while you are in another window, a system notification appears. Change the time with `notify_after` in `config.toml`; `0` turns notifications off. On Linux this needs `notify-send` or a terminal with notifications. In tmux over SSH they don't appear.
 
 ### Search inside files
 

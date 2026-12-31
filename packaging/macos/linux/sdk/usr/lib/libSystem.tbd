@@ -216,6 +216,7 @@ exports:
       - '_strsignal'
       - '_symlink'
       - '_sysconf'
+      - '_sysctl'
       - '_tan'
       - '_tanf'
       - '_tcgetattr'

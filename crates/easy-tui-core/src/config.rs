@@ -62,6 +62,7 @@ pub struct Config {
     pub preview_wrap: bool,
     pub preview_cache_mb: usize,
     pub media_thumbnails: bool,
+    pub play_music: bool,
     pub shell: String,
     pub terminal_sync_cwd: bool,
     pub config_dir: String,
@@ -112,6 +113,7 @@ impl Default for Config {
             preview_wrap: true,
             preview_cache_mb: 64,
             media_thumbnails: true,
+            play_music: true,
             shell: String::new(),
             terminal_sync_cwd: true,
             config_dir: String::new(),
@@ -240,6 +242,10 @@ pub struct Settings {
 pub struct Layout {
     /// Ширина превью в тысячных долях места, общего с файловыми панелями.
     pub preview: Option<u16>,
+    /// Громкость плеера, 0–100.
+    pub volume: Option<u8>,
+    /// Повтор: folder, song, off.
+    pub repeat: String,
 }
 
 pub fn default_dir() -> PathBuf {
@@ -279,6 +285,21 @@ fn read<T: DeserializeOwned + Default>(p: &Path) -> Result<T> {
     }
 }
 
+/// Суммы прежних `tidy.toml` из поставки: такой файл никто не правил, и его можно заменить новым.
+const OLD_TIDY: [&str; 4] = [
+    "dbfa7a1f100f47fe0a237d4e166786e8fbdc22c331dbdf34d5a90e9a3a4aa7c2",
+    "60934205b5c032904b1b5d64196749bebad6565129cfde87ef18897e9ea19598",
+    "1bfd4ad8e454ecd074f74e2b841ec5fecd4d497af9614a61e0813d5c296d4251",
+    "d87f8ec63dbb8197faa0a17e573e6ac6297e1979eb5b329b8a60581737ed6df9",
+];
+
+fn untouched(p: &Path) -> bool {
+    use sha2::{Digest, Sha256};
+    let Ok(b) = fs::read(p) else { return false };
+    let sum: String = Sha256::digest(&b).iter().map(|b| format!("{b:02x}")).collect();
+    OLD_TIDY.contains(&sum.as_str())
+}
+
 /// При первом запуске раскладывает файлы по умолчанию; существующие не трогает.
 pub fn load(dir: &Path) -> Result<Settings> {
     let path = dir.join("config.toml");
@@ -297,7 +318,7 @@ pub fn load(dir: &Path) -> Result<Settings> {
             ("keymap.toml", &keymap),
         ] {
             let p = dir.join(n);
-            if !p.exists() {
+            if !p.exists() || (n == "tidy.toml" && untouched(&p)) {
                 let _ = fs::write(p, text); // каталог может быть только для чтения
             }
         }
@@ -383,6 +404,21 @@ mod tests {
             assert_eq!(format!("{t:?}"), format!("{:?}", Theme::default()));
             let o: Open = toml::from_str(o).unwrap();
             assert_eq!(o.exec_mode, ExecMode::Ask);
+        }
+    }
+
+    #[test]
+    fn only_untouched_old_rules_are_replaced() {
+        for old in [include_str!("../tests/data/tidy-0.10.0-ru.toml"), include_str!("../tests/data/tidy-0.10.0-en.toml"), include_str!("../tests/data/tidy-formats-ru.toml")] {
+            let t = tempfile::tempdir().unwrap();
+            let p = t.path().join("tidy.toml");
+            fs::write(&p, old).unwrap();
+            load(t.path()).unwrap();
+            assert!(shipped()[3] == fs::read_to_string(&p).unwrap() && old != shipped()[3], "старые правила обновились");
+            let mine = format!("{old}# моё\n");
+            fs::write(&p, &mine).unwrap();
+            load(t.path()).unwrap();
+            assert_eq!(fs::read_to_string(&p).unwrap(), mine, "правленый файл не трогаем");
         }
     }
 

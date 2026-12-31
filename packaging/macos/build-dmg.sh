@@ -15,7 +15,7 @@ ROOT=$(cd "$HERE/../.." && pwd)
 SIGN_ID=${SIGN_ID:--}
 NOTARY_PROFILE=${NOTARY_PROFILE:-}
 APP_PATH=/Applications/easy-tui.app
-TOOLS="fzf 7zz pdftoppm pdftotext pdfinfo ffmpeg ffprobe"
+TOOLS="fzf 7zz pdftoppm pdftotext pdfinfo ffmpeg ffprobe ffplay"
 MAMBA=https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-1
 # rclone — официальная сборка: в conda-forge она без поддержки монтирования
 RCLONE=1.76.1
@@ -120,6 +120,8 @@ build() {
   chmod +x "$res/easy-tui.command"
   local t
   for t in $TOOLS; do cp -L "$work/env/bin/$t" "$res/tools/bin/$t"; done
+  # SDL2 из этого набора подгружает SDL3 на ходу, в списке зависимостей её нет
+  cp -L "$work/env/lib/libSDL3.dylib" "$res/tools/lib/libSDL3.dylib"
   libs "$work/env" "$res/tools"
   fetch "https://downloads.rclone.org/v$RCLONE/rclone-v$RCLONE-osx-$rc.zip" "$rc_sum" "$CACHE/rclone-$rc.zip"
   unzip -p "$CACHE/rclone-$rc.zip" '*/rclone' >"$res/tools/bin/rclone"
@@ -248,6 +250,7 @@ selftest() {
   run "$bin/pdfinfo" -v
   run "$bin/rclone" version
   run "$bin/ffprobe" -version
+  run "$bin/ffplay" -version
   run "$bin/ffmpeg" -v error -f lavfi -i testsrc=d=0.1 -frames:v 1 -f image2pipe -c:v png -
   # чистый PATH: easy-tui должен найти именно встроенные утилиты
   run env PATH=/usr/bin:/bin "$1/Contents/MacOS/easy-tui" --check

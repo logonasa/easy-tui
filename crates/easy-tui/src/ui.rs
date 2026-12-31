@@ -87,7 +87,8 @@ pub fn draw(f: &mut Frame, a: &mut App) {
         f.render_widget(tr!("окно слишком мало", "the window is too small"), full);
         return;
     }
-    let [main, foot] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(full);
+    let bar = crate::player::height(a, full);
+    let [main, music, foot] = Layout::vertical([Constraint::Min(1), Constraint::Length(bar), Constraint::Length(1)]).areas(full);
     a.preview_big &= a.focus == Focus::Files;
     if a.runner_view == RunnerView::Full && a.runner.is_some() {
         a.areas.runner = main;
@@ -97,6 +98,9 @@ pub fn draw(f: &mut Frame, a: &mut App) {
         preview(f, a, main);
     } else {
         layout(f, a, main);
+    }
+    if bar > 0 {
+        crate::player::draw(f, a, music);
     }
     footer(f, a, foot);
     chords(f, a, foot);
@@ -326,7 +330,7 @@ fn panel(f: &mut Frame, a: &mut App, i: usize, r: Rect) {
         let sel = pn.sel.contains(&e.path);
         let cut = a.is_cut(&e.path);
         let (icon, tint) = a.icons.file(e);
-        let icon = if cut { a.icons.pick("\u{f0c4}", "✂", "x") } else { icon };
+        let icon = if cut { a.icons.pick("\u{f0c4}", "✂", "x") } else if a.player.as_ref().is_some_and(|x| x.song() == e.path) { a.icons.pick("\u{f04b}", "▶", ">") } else { icon };
         let bg = match (cur && active, sel) {
             (true, _) => p.cursor,
             (_, true) => p.panel_alt,
@@ -682,7 +686,9 @@ fn footer(f: &mut Frame, a: &App, r: Rect) {
                 }
             }
         }
-        s.push(Span::styled(format!(" {} ", clean(&path)), Style::new().fg(p.fg)));
+        // у плеера подсказка важнее пути
+        let path = if a.focus == Focus::Player { String::new() } else { format!("{} ", clean(&path)) };
+        s.push(Span::styled(format!(" {path}"), Style::new().fg(p.fg)));
         let hint = match a.focus {
             Focus::Files if arcfs::holds(&pn.path) => tr!("внутри архива · Ctrl+C копировать · E распаковать всё", "inside an archive · Ctrl+C copy · E extract all"),
             Focus::Files if trashcan::is_root(&pn.path) => tr!("Enter вернуть · → заглянуть в папку · D удалить · C очистить всё", "Enter restore · → look into a folder · D delete · C empty"),
@@ -691,6 +697,7 @@ fn footer(f: &mut Frame, a: &App, r: Rect) {
             Focus::Sidebar => tr!("Enter перейти · F2 извлечь · d открепить · J/K переставить · Esc назад", "Enter open · F2 eject · d unpin · J/K reorder · Esc back"),
             Focus::Processes => tr!("Пробел пауза · L лимит · Enter подробно · d отменить · D очистить", "Space pause · L limit · Enter details · d cancel · D clear"),
             Focus::Clipboard => tr!("d убрать · D очистить · c скрыть · Esc назад", "d remove · D clear · c hide · Esc back"),
+            Focus::Player => tr!("Пробел пауза · ←→ перемотка · ↑↓ громкость · n/N песня · r повтор · d стоп · Esc", "Space pause · ←→ seek · ↑↓ volume · n/N song · r repeat · d stop · Esc"),
             Focus::Runner => tr!("клавиши уходят в терминал", "keys go to the terminal"),
         };
         s.push(Span::styled(hint, Style::new().fg(p.muted)));

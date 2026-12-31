@@ -942,9 +942,9 @@ impl Builder<'_> {
                 _ => {}
             }
         }
-        for k in ["title", "artist", "album"] {
+        for (k, name) in [("title", tr!("Название", "Title")), ("artist", tr!("Исполнитель", "Artist")), ("album", tr!("Альбом", "Album"))] {
             if let Some(v) = j["format"]["tags"][k].as_str() {
-                self.field(k, v);
+                self.field(name, v);
             }
         }
         if self.env.cfg.media_thumbnails && self.env.picker.is_some() {

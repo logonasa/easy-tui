@@ -26,7 +26,7 @@ Previews, panels, background copying, search inside documents and cloud storage,
 <img src="docs/images/en/tidy.webp" alt="Tidy up a folder">
 
 **Tidy up a folder**<br>
-`i o` sorts Downloads into folders, photos by month. You see the plan first, and `u` puts everything back.
+`i o` sorts Downloads into folders by type and format, photos also by month. You see the plan first, and `u` puts everything back.
 
 </td>
 <td width="50%" valign="top">
@@ -74,6 +74,24 @@ Go into a zip or 7z like into a folder and copy out a single file, without extra
 
 </td>
 </tr>
+<tr>
+<td width="50%" valign="top">
+
+<img src="docs/images/en/music.webp" alt="Music">
+
+**Music**<br>
+`Enter` on a song plays it and the rest of the folder while you go on working with files.
+
+</td>
+<td width="50%" valign="top">
+
+<img src="docs/images/en/storage.png" alt="Storage">
+
+**Network and cloud storage**<br>
+`g s` opens S3, SMB, NFS, SFTP, WebDAV, Google Drive and others as ordinary folders.
+
+</td>
+</tr>
 </table>
 
 ## And also
@@ -101,7 +119,7 @@ Packages are on the [releases page](https://github.com/logonasa/easy-tui/release
 | Debian, Ubuntu | `…-linux-….deb` | `sudo apt install ./file.deb` |
 | Fedora, RHEL, openSUSE | `…-linux-….rpm` | `sudo dnf install ./file.rpm`; openSUSE: `sudo zypper install --allow-unsigned-rpm ./file.rpm` |
 | Arch, Manjaro, EndeavourOS | `…-linux-….pkg.tar.zst` | `sudo pacman -U ./file.pkg.tar.zst`, then `sudo pacman -S --needed fzf 7zip poppler ffmpeg rclone fuse3` |
-| Alpine Linux | `…-linux-….apk` | `apk add --allow-untrusted ./file.apk`, then `apk add fzf 7zip poppler-utils ffmpeg rclone fuse3` |
+| Alpine Linux | `…-linux-….apk` | `apk add --allow-untrusted ./file.apk`, then `apk add fzf 7zip poppler-utils ffmpeg ffplay rclone fuse3` |
 | FreeBSD 14 and 15 | `…-freebsd-amd64.pkg` | `pkg add ./file.pkg`, then `pkg install fzf 7-zip poppler-utils ffmpeg rclone` |
 
 The packages are not signed. On macOS, run this once after installing:

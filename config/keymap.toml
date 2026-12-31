@@ -35,6 +35,12 @@ preview_narrower   = ["-"]  # Narrower preview
 preview_down       = ["J"]  # Scroll preview or PDF forward
 preview_up         = ["K"]  # Scroll preview or PDF back
 
+# Music
+player             = ["M"]  # Player: seek, volume, repeat
+play_pause         = ["v"]  # Music: pause and resume
+next_song          = [">"]  # Next song
+prev_song          = ["<"]  # Previous song
+
 # File operations
 cut                = ["ctrl+x"]  # Cut
 copy               = ["ctrl+c"]  # Copy

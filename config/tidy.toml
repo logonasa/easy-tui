@@ -5,6 +5,7 @@ keep_days = 1
 
 # Rules are checked from top to bottom, the first match wins. Files without a rule and folders stay where they are.
 #   folder: where to put files, inside the same folder, or a full path, or from home: "~/Documents/Invoices"
+#           {ext}: the format in capitals: PDF, DOCX, MP3
 #           {year} and {month}: photos use the date taken, other files their own date
 #   ext:    file extensions
 #   name:   file names, * is any text; with both ext and name, both must match
@@ -15,25 +16,33 @@ keep_days = 1
 # name = ["*invoice*", "*receipt*"]
 
 [[rule]]
-folder = "Photos/{year}-{month}"
-ext = ["jpg", "jpeg", "heic", "heif", "png", "webp", "gif", "avif", "tif", "tiff", "bmp", "dng", "cr2", "cr3", "nef", "arw", "raf"]
+folder = "Photos/{ext}/{year}-{month}"
+ext = ["jpg", "jpeg", "jfif", "heic", "heif", "png", "webp", "gif", "avif", "jxl", "tif", "tiff", "bmp", "svg", "psd", "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2"]
 
 [[rule]]
-folder = "Videos"
+folder = "Videos/{ext}"
 ext = ["mp4", "mov", "mkv", "avi", "webm", "m4v", "wmv", "flv", "mpg", "mpeg", "3gp"]
 
 [[rule]]
-folder = "Music"
-ext = ["mp3", "flac", "wav", "ogg", "opus", "m4a", "aac", "wma", "aiff"]
+folder = "Music/{ext}"
+ext = ["mp3", "flac", "wav", "ogg", "opus", "m4a", "m4b", "aac", "wma", "aif", "aiff", "ape", "wv", "mka", "amr", "mid"]
 
 [[rule]]
-folder = "Documents"
-ext = ["pdf", "doc", "docx", "odt", "rtf", "xls", "xlsx", "ods", "csv", "ppt", "pptx", "odp", "txt", "md", "epub", "fb2", "djvu", "pages", "numbers"]
+folder = "Documents/{ext}"
+ext = ["pdf", "doc", "docx", "odt", "rtf", "xls", "xlsx", "ods", "csv", "ppt", "pptx", "odp", "txt", "md", "epub", "fb2", "mobi", "djvu", "pages", "numbers", "key", "html", "htm"]
+
+[[rule]]
+folder = "Scripts/{ext}"
+ext = ["py", "ipynb", "sh", "bash", "zsh", "fish", "ps1", "bat", "cmd", "js", "jsx", "tsx", "rb", "pl", "php", "lua", "go", "rs", "c", "h", "cpp", "hpp", "cs", "java", "kt", "swift", "sql", "r", "css"]
+
+[[rule]]
+folder = "Data/{ext}"
+ext = ["json", "yaml", "yml", "toml", "xml"]
 
 [[rule]]
 folder = "Archives"
 ext = ["zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst"]
 
 [[rule]]
-folder = "Programs"
+folder = "Programs/{ext}"
 ext = ["dmg", "pkg", "exe", "msi", "deb", "rpm", "apk", "appimage", "iso"]

@@ -1,0 +1,39 @@
+# Порядок в папке (i o): какие файлы куда разложить.
+
+# Файлы, появившиеся за последние столько дней, не трогать: 1 — только сегодняшние, 0 — раскладывать все.
+keep_days = 1
+
+# Правила проверяются сверху вниз, срабатывает первое подошедшее. Файлы без правила и папки остаются на месте.
+#   folder — куда: внутри этой же папки, либо полный путь, либо от домашней: "~/Документы/Счета"
+#            {year} и {month} — год и месяц: у фото по дате съёмки, у остальных по дате файла
+#   ext    — расширения
+#   name   — имена, где * — любые знаки; если есть и ext, и name, должны подойти оба
+#
+# Своё правило, например, для счетов:
+# [[rule]]
+# folder = "Бухгалтерия/{year}"
+# name = ["*счет*", "*счёт*", "*invoice*"]
+
+[[rule]]
+folder = "Фото/{year}-{month}"
+ext = ["jpg", "jpeg", "heic", "heif", "png", "webp", "gif", "avif", "tif", "tiff", "bmp", "dng", "cr2", "cr3", "nef", "arw", "raf"]
+
+[[rule]]
+folder = "Видео"
+ext = ["mp4", "mov", "mkv", "avi", "webm", "m4v", "wmv", "flv", "mpg", "mpeg", "3gp"]
+
+[[rule]]
+folder = "Музыка"
+ext = ["mp3", "flac", "wav", "ogg", "opus", "m4a", "aac", "wma", "aiff"]
+
+[[rule]]
+folder = "Документы"
+ext = ["pdf", "doc", "docx", "odt", "rtf", "xls", "xlsx", "ods", "csv", "ppt", "pptx", "odp", "txt", "md", "epub", "fb2", "djvu", "pages", "numbers"]
+
+[[rule]]
+folder = "Архивы"
+ext = ["zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst"]
+
+[[rule]]
+folder = "Программы"
+ext = ["dmg", "pkg", "exe", "msi", "deb", "rpm", "apk", "appimage", "iso"]

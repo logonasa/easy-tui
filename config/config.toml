@@ -37,6 +37,7 @@ preview_line_numbers = true
 preview_wrap = true          # long lines continue on the next row
 preview_cache_mb = 64
 media_thumbnails = true      # video frame and audio cover
+play_music = true            # Enter on a song plays it here (needs ffplay from ffmpeg); false: external player
 
 shell = ""                   # empty: $SHELL, PowerShell on Windows
 terminal_sync_cwd = true     # the terminal follows the folder of the active panel

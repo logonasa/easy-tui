@@ -58,6 +58,9 @@ use tokio::sync::mpsc::UnboundedSender;
 #[cfg_attr(not(unix), allow(dead_code))] // приём файлов из других окон есть только в Unix
 pub enum Msg {
     Input(Event),
+    /// Подписи песни.
+    Song(PathBuf, crate::player::Tags),
+    SongEnd { gen: u64, played: bool, why: String },
     Dir { panel: u64, gen: u64, path: PathBuf, mtime: Option<SystemTime>, result: Result<Vec<Entry>, String> },
     Sizes { panel: u64, gen: u64, sizes: Vec<(PathBuf, u64)> },
     Changed(Vec<u64>),
@@ -133,6 +136,7 @@ pub enum Focus {
     Processes,
     Clipboard,
     Runner,
+    Player,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -265,9 +269,11 @@ pub struct Areas {
     pub tasks: Spots,
     pub clipboard: Rect,
     pub runner: Rect,
+    pub player: crate::player::Spots,
 }
 
 pub struct App {
+    pub player: Option<crate::player::Player>,
     /// Активно ли окно терминала; `None` — терминал не сообщает.
     focused: Option<bool>,
     last_input: Instant,
@@ -453,6 +459,7 @@ impl App {
         let storage = Arc::new(Storage::new(&set.dir, &set.config.tools.rclone));
         let git = if set.config.git_status { proc::which("git") } else { None };
         let mut a = App {
+            player: None,
             pal: env.pal.clone(),
             icons: env.icons,
             env: Arc::new(env),
@@ -934,7 +941,7 @@ impl App {
                 self.preview_big = false;
                 return false;
             }
-            Action::PreviewUp | Action::PreviewDown | Action::Help | Action::Refresh | Action::Edit => return false,
+            Action::PlayPause | Action::NextSong | Action::PrevSong | Action::PreviewUp | Action::PreviewDown | Action::Help | Action::Refresh | Action::Edit => return false,
             _ => self.say(tr!("сначала закрой превью: Esc", "close the preview first: Esc")),
         }
         true
@@ -1052,6 +1059,8 @@ impl App {
                 }
             },
             Msg::Launch(p, l) => self.launch(p, l),
+            Msg::Song(p, t) => self.on_song(p, t),
+            Msg::SongEnd { gen, played, why } => self.on_song_end(gen, played, &why),
             Msg::Status(s, true) => self.err(s),
             Msg::Status(s, false) => self.say(s),
             Msg::Mounted { panel, path, tried, result } => self.on_mounted(panel, path, tried, result),
@@ -1333,6 +1342,7 @@ impl App {
         };
         match self.focus {
             Focus::Files | Focus::Runner => return false,
+            Focus::Player => return self.player_action(a),
             Focus::Sidebar => {
                 let items = self.side_items();
                 if list(&mut self.side, items.len()) {
@@ -1482,6 +1492,9 @@ impl App {
                     if arcfs::is_inside(&e.path) {
                         return self.open_from_archive(e);
                     }
+                    if self.play(&e.path) {
+                        return;
+                    }
                     let (cfg, open) = (self.set.config.clone(), self.set.open.clone());
                     self.bg(move |tx| {
                         let l = opener::plan(&e, &cfg, &open);
@@ -1517,6 +1530,7 @@ impl App {
                 self.focus = Focus::Clipboard;
             }
             Action::FocusProcesses => self.focus = Focus::Processes,
+            Action::Player | Action::PlayPause | Action::NextSong | Action::PrevSong => self.music_action(a),
             Action::SpeedLimit => self.open_limit(None),
             Action::ToggleRunner => self.toggle_runner(),
             Action::ZoomRunner => {
@@ -2401,6 +2415,7 @@ impl App {
     }
 
     pub fn shutdown(&mut self) {
+        self.stop_music();
         self.save_session(true);
         if let Some(c) = &self.mounting {
             c.cancel();

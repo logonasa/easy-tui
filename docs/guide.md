@@ -5,6 +5,7 @@
 - [Optional tools](#optional-tools)
 - [Keys](#keys)
   - [Pause, speed limit and notifications](#pause-speed-limit-and-notifications)
+  - [Music](#music)
   - [Previous versions](#previous-versions)
   - [Folder snapshot](#folder-snapshot)
   - [Tidying up a folder](#tidying-up-a-folder)
@@ -38,7 +39,7 @@ easy-tui works without any of them; only the matching feature is missing.
 | fzf | `f` search (otherwise built in) | `fzf` | `fzf` | `fzf` | `winget install junegunn.fzf` | `fzf` |
 | 7-Zip | `A`, `E`, 7z/rar/iso previews | `7zip` | `7zip` | `sevenzip` | `winget install 7zip.7zip` | `7-zip` |
 | poppler | PDF previews | `poppler-utils` | `poppler-utils` | `poppler` | `scoop install poppler` | `poppler-utils` |
-| ffmpeg | `i v` converter, media details and thumbnails, HEIC/AVIF | `ffmpeg` | `ffmpeg` | `ffmpeg` | `winget install Gyan.FFmpeg` | `ffmpeg` |
+| ffmpeg | music, `i v` converter, media details and thumbnails, HEIC/AVIF | `ffmpeg` | `ffmpeg` | `ffmpeg` | `winget install Gyan.FFmpeg` | `ffmpeg` |
 | rclone | `g s` storage | `rclone fuse3` | `rclone fuse3` | `rclone` | `winget install Rclone.Rclone WinFsp.WinFsp` | `rclone` |
 | LibreOffice | opening documents, `.doc` previews | `libreoffice` | `libreoffice` | `--cask libreoffice` | `winget install TheDocumentFoundation.LibreOffice` | `libreoffice` |
 
@@ -77,6 +78,8 @@ Icons need a [Nerd Font](https://www.nerdfonts.com) selected in your terminal. W
 | `i n` | folder snapshot: what appeared, changed or vanished |
 | `i o` | tidy up: sort the files of this folder into subfolders |
 | `i v` | convert video, photos or audio |
+| `Enter` on a song | play it here, then the rest of the folder |
+| `v` `<` `>` `M` | music: pause, previous, next, go to the player |
 | `i w` | which programs are using a file, folder or drive |
 | `i t` | test a USB drive: speed and real capacity |
 | `i u` `i d` `i c` `i s` `i p` `i f` | disk usage, duplicate files, checksums, sync, permissions, compare |
@@ -96,6 +99,17 @@ Press `P` to go to the Processes window. The selected operation has buttons for 
 - Archiving can be paused but not limited. Uploads to a cloud can be limited but not paused.
 - When an operation longer than 10 seconds ends while you are in another window, a system notification appears. Change the time with `notify_after` in `config.toml`; `0` turns notifications off. On Linux this needs `notify-send` or a terminal with notifications. In tmux over SSH they don't appear.
 
+### Music
+
+`Enter` on a song plays it, and the other songs of the folder follow in the order of the list. The player bar above the bottom line shows the song, the time and what comes next. You can go on working with files meanwhile.
+
+- From any window: `v` pauses and resumes, `>` and `<` switch songs.
+- `M` goes to the player bar: `←` `→` seek 10 seconds, `PgUp` `PgDn` a minute, `↑` `↓` change the volume, `n` `N` switch songs, `r` changes repeat (folder, song, off), `Enter` finds the song in its folder, `d` stops, `Esc` goes back.
+- With the mouse: click the line to seek and the buttons to control. The wheel changes the volume, over the line it seeks.
+- The sound is played by `ffplay`, which is part of ffmpeg. On Alpine it is a separate package, `ffplay`. Without it the song opens in the system player.
+- Over SSH the sound comes from the computer easy-tui runs on, not from yours.
+- To use an external player again, set `play_music = false` in `config.toml`. A rule for these files in `open.toml` also wins.
+
 ### Previous versions
 
 Each time you edit a file in the preview (`e`) and save it, the previous content is kept. `i h` lists the versions of the file and shows what changed in each one.
@@ -112,9 +126,10 @@ A snapshot keeps names, sizes and times, not contents, so it cannot bring a file
 
 ### Tidying up a folder
 
-`i o` shows how the files of the open folder, for example Downloads, would be sorted: photos by month taken (`Photos/2026-12`), then videos, music, documents, archives and programs. Nothing moves until you press `Enter`, and `u` puts everything back.
+`i o` shows how the files of the open folder, for example Downloads, would be sorted: photos, videos, music, documents, scripts, data (JSON, YAML, XML) and programs go into a folder of their own and then by format, such as `Documents/PDF` or `Music/FLAC`. Photos are also split by month taken: `Photos/JPG/2026-12`. Archives stay together. Nothing moves until you press `Enter`, and `u` puts everything back.
 
 - `Space` leaves a file or a whole group out, `→` and `←` expand and collapse a group.
+- Pressed inside `Documents` or another sorted folder, it splits that folder by format.
 - Folders, unfinished downloads, files without a rule and files that appeared today stay where they are. `n` includes today's files.
 - `e` opens the rules, `tidy.toml`. You can add your own, for example invoices by year:
 
@@ -124,7 +139,7 @@ folder = "Accounting/{year}"
 name = ["*invoice*", "*receipt*"]
 ```
 
-The first matching rule wins, so put yours above the others. If a name is taken, the file gets a number.
+`{ext}` in a folder name is the format, `{year}` and `{month}` are the date. To sort photos by format only, change their rule to `Photos/{ext}`. The first matching rule wins, so put yours above the others. If a name is taken, the file gets a number.
 
 ### Converter
 

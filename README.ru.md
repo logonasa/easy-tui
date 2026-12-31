@@ -26,7 +26,7 @@
 <img src="docs/images/ru/tidy.webp" alt="Порядок в папке">
 
 **Порядок в папке**<br>
-`i o` раскладывает Загрузки по папкам, фото по месяцам. Сначала показывает план, а `u` возвращает всё как было.
+`i o` раскладывает Загрузки по видам и форматам, фото ещё и по месяцам. Сначала показывает план, а `u` возвращает всё как было.
 
 </td>
 <td width="50%" valign="top">
@@ -74,6 +74,24 @@
 
 </td>
 </tr>
+<tr>
+<td width="50%" valign="top">
+
+<img src="docs/images/ru/music.webp" alt="Музыка">
+
+**Музыка**<br>
+`Enter` на песне включает её и остальные песни папки, а вы продолжаете работать с файлами.
+
+</td>
+<td width="50%" valign="top">
+
+<img src="docs/images/ru/storage.png" alt="Хранилища">
+
+**Сеть и облака**<br>
+`g s` открывает S3, SMB, NFS, SFTP, WebDAV, Google Drive и другие как обычные папки.
+
+</td>
+</tr>
 </table>
 
 ## А ещё
@@ -101,7 +119,7 @@
 | Debian, Ubuntu | `…-linux-….deb` | `sudo apt install ./файл.deb` |
 | Fedora, RHEL, openSUSE | `…-linux-….rpm` | `sudo dnf install ./файл.rpm`, в openSUSE `sudo zypper install --allow-unsigned-rpm ./файл.rpm` |
 | Arch, Manjaro, EndeavourOS | `…-linux-….pkg.tar.zst` | `sudo pacman -U ./файл.pkg.tar.zst`, затем `sudo pacman -S --needed fzf 7zip poppler ffmpeg rclone fuse3` |
-| Alpine | `…-linux-….apk` | `apk add --allow-untrusted ./файл.apk`, затем `apk add fzf 7zip poppler-utils ffmpeg rclone fuse3` |
+| Alpine | `…-linux-….apk` | `apk add --allow-untrusted ./файл.apk`, затем `apk add fzf 7zip poppler-utils ffmpeg ffplay rclone fuse3` |
 | FreeBSD 14 и 15 | `…-freebsd-amd64.pkg` | `pkg add ./файл.pkg`, затем `pkg install fzf 7-zip poppler-utils ffmpeg rclone` |
 
 Пакеты не подписаны. На маке после установки один раз выполните:

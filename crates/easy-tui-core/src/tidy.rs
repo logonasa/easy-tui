@@ -1,5 +1,5 @@
 //! Порядок в папке: какие файлы по каким папкам разложить. Здесь только план, переносит `fsops::put_into`.
-use crate::{entry, places, trf, CancellationToken};
+use crate::{entry, places, tr, trf, CancellationToken};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Datelike, Local, NaiveDate};
 use serde::Deserialize;
@@ -34,7 +34,7 @@ pub struct Item {
     pub size: u64,
     /// Куда: полный путь папки.
     pub folder: PathBuf,
-    /// Часть пути папки, которая у файлов группы разная: месяц.
+    /// Часть пути папки, которая у файлов группы разная: формат, месяц.
     pub sub: String,
 }
 
@@ -118,6 +118,29 @@ fn taken(p: &Path) -> Option<(i32, u32)> {
     ((1990..=Local::now().year() + 1).contains(&(d.year as i32)) && (1..=12).contains(&d.month)).then_some((d.year as i32, d.month as u32))
 }
 
+/// Имя папки для формата: у одного формата бывает несколько расширений.
+fn format(ext: &str) -> String {
+    match ext {
+        "" => tr!("Без расширения", "No extension").into(),
+        "jpeg" | "jfif" => "JPG".into(),
+        "heif" => "HEIC".into(),
+        "tif" => "TIFF".into(),
+        "aif" => "AIFF".into(),
+        "mpeg" => "MPG".into(),
+        "htm" => "HTML".into(),
+        "yml" => "YAML".into(),
+        x => x.to_uppercase(),
+    }
+}
+
+/// Папка внутри `dir`. Если мы уже в «Документах», а правило ведёт в «Документы/PDF», вторые «Документы» не нужны.
+fn inside(dir: &Path, folder: &str) -> PathBuf {
+    let parts: Vec<&str> = folder.split('/').filter(|s| !s.is_empty()).collect();
+    let here: Vec<Vec<char>> = dir.iter().map(|s| plain(&s.to_string_lossy())).collect();
+    let n = (1..=parts.len()).rev().find(|n| here.ends_with(&parts[..*n].iter().map(|s| plain(s)).collect::<Vec<_>>())).unwrap_or(0);
+    dir.join(parts[n..].iter().collect::<PathBuf>())
+}
+
 const PARTIAL: &[&str] = &["crdownload", "part", "partial", "download", "opdownload", "aria2", "!ut", "tmp"];
 
 /// Составляет план. `today` — сегодняшнее число, `fresh` — раскладывать и недавние файлы.
@@ -160,11 +183,12 @@ pub fn plan(dir: &Path, r: &Rules, today: NaiveDate, fresh: bool, cancel: &Cance
         }
         let rule = &r.rules[i].folder;
         let when = || taken(&path).or(changed.map(|d| (d.year(), d.month()))).unwrap_or((today.year(), today.month()));
-        let (y, mo) = if rule.contains('{') { when() } else { (0, 0) };
-        let fill = |s: &str| s.replace("{year}", &format!("{y:04}")).replace("{month}", &format!("{mo:02}"));
+        let (y, mo) = if rule.contains("{year}") || rule.contains("{month}") { when() } else { (0, 0) };
+        let fill = |s: &str| s.replace("{ext}", &format(&ext)).replace("{year}", &format!("{y:04}")).replace("{month}", &format!("{mo:02}"));
         let folder = match rule.strip_prefix("~/") {
             Some(s) => places::home().join(fill(s)),
-            None => dir.join(fill(rule)),
+            None if Path::new(rule).is_absolute() => fill(rule).into(),
+            None => inside(dir, &fill(rule)),
         };
         if folder == dir {
             plan.other += 1;
@@ -173,11 +197,14 @@ pub fn plan(dir: &Path, r: &Rules, today: NaiveDate, fresh: bool, cancel: &Cance
         let sub = rule.find('{').map_or(String::new(), |n| fill(&rule[rule[..n].rfind('/').map_or(0, |i| i + 1)..]));
         plan.groups[i].items.push(Item { path, size: m.len(), folder, sub });
     }
+    for g in &mut plan.groups {
+        g.items.sort_by(|a, b| a.sub.cmp(&b.sub));
+    }
     plan.groups.retain(|g| !g.items.is_empty());
     Ok(plan)
 }
 
-/// Название группы: путь папки до первой части с датой.
+/// Название группы: путь папки до первой части, которая у файлов разная.
 fn group(folder: &str) -> String {
     let fixed: Vec<&str> = folder.split('/').take_while(|s| !s.contains('{')).collect();
     if fixed.is_empty() { folder.into() } else { fixed.join("/") }
@@ -219,10 +246,10 @@ mod tests {
     fn plans_moves_and_undoes() {
         let t = tempfile::tempdir().unwrap();
         let d = t.path().join("Загрузки");
-        fs::create_dir_all(d.join("Документы")).unwrap();
+        fs::create_dir_all(d.join("Документы/PDF")).unwrap();
         fs::create_dir(d.join("папка.pdf")).unwrap();
         fs::write(d.join("a.jpg"), photo("2024:03:09 10:00:00")).unwrap();
-        for f in ["b.PNG", "Договор.pdf", "Документы/Договор.pdf", "фильм.mkv", "фильм.mkv.part", "x.zip.crdownload", "что-то", ".скрытый.pdf", "счёт 1.pdf"] {
+        for f in ["b.PNG", "Договор.pdf", "Документы/PDF/Договор.pdf", "фильм.mkv", "фильм.mkv.part", "x.zip.crdownload", "что-то", ".скрытый.pdf", "счёт 1.pdf"] {
             fs::write(d.join(f), f).unwrap();
         }
         let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000); // ноябрь 2023
@@ -237,22 +264,60 @@ mod tests {
         let p = plan(&d, &r, today, true, &c).unwrap();
         assert_eq!(p, tomorrow);
         let got: Vec<_> = p.groups.iter().map(|g| (g.name.as_str(), g.items.iter().map(|i| (i.path.file_name().unwrap().to_str().unwrap(), i.sub.as_str())).collect::<Vec<_>>())).collect();
-        assert_eq!(got, [("Счета", vec![("счёт 1.pdf", "")]), ("Фото", vec![("a.jpg", "2024-03"), ("b.PNG", "2023-11")]), ("Документы", vec![("Договор.pdf", "")])]);
+        assert_eq!(got, [("Счета", vec![("счёт 1.pdf", "")]), ("Фото", vec![("a.jpg", "JPG/2024-03"), ("b.PNG", "PNG/2023-11")]), ("Документы", vec![("Договор.pdf", "PDF")])]);
 
         let v: Vec<_> = p.groups.iter().flat_map(|g| &g.items).map(|i| (i.path.clone(), i.folder.clone())).collect();
         let (progress, undo) = (Progress::default(), Mutex::new(vec![]));
         let ctx = Ctx { cancel: &c, progress: &progress, verify_content: false, undo: &undo, plan: None, trail: None };
         let out = fsops::put_into(&v, &ctx).unwrap();
         assert_eq!(out.len(), 4);
-        assert_eq!(fs::read_to_string(d.join("Документы/Договор_1.pdf")).unwrap(), "Договор.pdf", "занятое имя не затирается");
-        assert!(d.join("Фото/2023-11/b.PNG").exists() && d.join("Фото/2024-03/a.jpg").exists() && !d.join("a.jpg").exists());
+        assert_eq!(fs::read_to_string(d.join("Документы/PDF/Договор_1.pdf")).unwrap(), "Договор.pdf", "занятое имя не затирается");
+        assert!(d.join("Фото/PNG/2023-11/b.PNG").exists() && d.join("Фото/JPG/2024-03/a.jpg").exists() && !d.join("a.jpg").exists());
         assert!(plan(&d, &r, today, true, &c).unwrap().groups.is_empty(), "второй раз раскладывать нечего");
 
         let steps = std::mem::take(&mut *undo.lock().unwrap());
         crate::undo::run(steps, &ctx).unwrap();
         assert!(d.join("a.jpg").exists() && d.join("Договор.pdf").exists());
         assert!(!d.join("Фото").exists() && !d.join("Счета").exists(), "созданные папки убраны");
-        assert_eq!(fs::read_to_string(d.join("Документы/Договор.pdf")).unwrap(), "Документы/Договор.pdf");
+        assert_eq!(fs::read_to_string(d.join("Документы/PDF/Договор.pdf")).unwrap(), "Документы/PDF/Договор.pdf");
+    }
+
+    #[test]
+    fn sorts_by_format() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("Загрузки");
+        fs::create_dir_all(d.join("Документы/PDF")).unwrap();
+        let names = ["a.pdf", "b.DOC", "c.docx", "d.xlsx", "e.md", "f.py", "g.sh", "h.mp3", "i.FLAC", "j.zip", "k.7z", "l.dmg", "m.mkv", "n.unknown", "o.json", "p.yml"];
+        for f in names {
+            fs::write(d.join(f), f).unwrap();
+            fs::write(d.join("Документы").join(f), f).unwrap();
+            fs::write(d.join("Документы/PDF").join(f), f).unwrap();
+        }
+        let (r, c, today) = (shipped(), CancellationToken::new(), Local::now().date_naive());
+        let to = |dir: &Path, name: &str| {
+            let p = plan(dir, &r, today, true, &c).unwrap();
+            let i = p.groups.iter().flat_map(|g| &g.items).find(|i| i.path.ends_with(name))?;
+            Some(i.folder.strip_prefix(&d).unwrap().to_str().unwrap().replace('\\', "/"))
+        };
+        let got: Vec<_> = names.iter().map(|n| to(&d, n).unwrap_or_default()).collect();
+        assert_eq!(got, ["Документы/PDF", "Документы/DOC", "Документы/DOCX", "Документы/XLSX", "Документы/MD", "Скрипты/PY", "Скрипты/SH", "Музыка/MP3", "Музыка/FLAC", "Архивы", "Архивы", "Программы/DMG", "Видео/MKV", "", "Данные/JSON", "Данные/YAML"]);
+        // внутри уже разложенной папки вторая такая же не появляется
+        assert_eq!(to(&d.join("Документы"), "c.docx").unwrap(), "Документы/DOCX");
+        assert_eq!(to(&d.join("Документы"), "f.py").unwrap(), "Документы/Скрипты/PY");
+        assert_eq!(to(&d.join("Документы/PDF"), "a.pdf"), None, "файл уже на месте");
+        assert_eq!([format("jpeg"), format("tif"), format("heif"), format("webp")], ["JPG", "TIFF", "HEIC", "WEBP"]);
+    }
+
+    /// Одно расширение не должно попадать в два правила.
+    #[test]
+    fn shipped_rules_do_not_overlap() {
+        for text in [include_str!("../../../config/ru/tidy.toml"), include_str!("../../../config/tidy.toml")] {
+            let r: Rules = toml::from_str(text).unwrap();
+            let mut seen = std::collections::HashSet::new();
+            for e in r.rules.iter().flat_map(|r| &r.ext) {
+                assert!(seen.insert(e.clone()), "{e} встречается дважды");
+            }
+        }
     }
 
     #[test]

@@ -190,6 +190,12 @@ actions! {
         PreviewDown "preview_down" ["J"] "Прокрутить превью или PDF вперёд";
         PreviewUp "preview_up" ["K"] "Прокрутить превью или PDF назад";
     }
+    "Музыка" {
+        Player "player" ["M"] "Плеер: перемотка, громкость, повтор";
+        PlayPause "play_pause" ["v"] "Музыка: пауза и продолжение";
+        NextSong "next_song" [">"] "Следующая песня";
+        PrevSong "prev_song" ["<"] "Предыдущая песня";
+    }
     "Файловые операции" {
         Cut "cut" ["ctrl+x"] "Вырезать";
         Copy "copy" ["ctrl+c"] "Копировать";
@@ -298,6 +304,9 @@ fn aliases(a: Action) -> &'static str {
         CopyPath => "адрес расположение location clipboard",
         SelectAll => "отметить mark",
         Toggle => "выделить пометить select mark",
+        Player => "музыка звук песня громкость тише громче перемотать остановить стоп music sound song volume seek stop",
+        PlayPause => "остановить играть звук плеер pause play stop",
+        NextSong | PrevSong => "музыка трек плеер music track",
         Fzf => "искать найти файл имя search name",
         Filter => "отобрать grep",
         Search => "искать найти find",

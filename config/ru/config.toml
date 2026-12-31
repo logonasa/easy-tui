@@ -37,6 +37,7 @@ preview_line_numbers = true
 preview_wrap = true          # длинные строки переносятся
 preview_cache_mb = 64
 media_thumbnails = true      # кадр из видео и обложка аудио
+play_music = true            # Enter на песне играет её здесь (нужен ffplay из ffmpeg); false — внешний плеер
 
 shell = ""                   # пусто — $SHELL, на Windows PowerShell
 terminal_sync_cwd = true     # терминал переходит в каталог активной панели

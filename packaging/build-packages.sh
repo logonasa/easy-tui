@@ -22,7 +22,7 @@ NFPM=2.49.2
 # rclone — официальная сборка: в conda-forge она без поддержки монтирования
 RCLONE=1.76.1
 FREEBSD=14.4
-TOOLS="fzf 7zz pdftoppm pdftotext pdfinfo ffmpeg ffprobe"
+TOOLS="fzf 7zz pdftoppm pdftotext pdfinfo ffmpeg ffprobe ffplay"
 FONT=JetBrainsMonoNerdFontMono-Regular.ttf
 mkdir -p "$CACHE" dist
 
@@ -131,6 +131,8 @@ windows() {
     [ -n "$src" ] || die "нет $t.exe"
     cp -L "$src" "$stage/tools/bin/"
   done
+  # SDL2 из этого набора подгружает SDL3 на ходу, в списке зависимостей её нет
+  cp -L "$env/Library/bin/SDL3.dll" "$stage/tools/bin/"
   dlls "$env" "$stage/tools/bin"
   fetch "https://downloads.rclone.org/v$RCLONE/rclone-v$RCLONE-windows-amd64.zip" \
     dd427474e0cdb8bf1461c742340c893f153ec7bede92e5c1c80659248ec1dfa8 "$CACHE/rclone-$RCLONE-win.zip"

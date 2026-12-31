@@ -210,6 +210,7 @@ impl App {
         }
         let on = |p: &std::path::Path| d.mounts.iter().any(|m| p.starts_with(m));
         // всё своё с диска убираем, иначе он занят нами же
+        self.stop_music_on(&d.mounts);
         let home = easy_tui_core::places::home();
         for i in 0..self.panels.len() {
             if on(&self.panels[i].path) {

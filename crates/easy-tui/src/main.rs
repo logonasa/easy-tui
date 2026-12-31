@@ -24,6 +24,7 @@ mod opener;
 mod panel;
 mod paste;
 mod places;
+mod player;
 mod preview;
 mod runner;
 mod search;
@@ -488,6 +489,7 @@ async fn main_loop(app: &mut App, term: &mut Term, rx: &mut tokio::sync::mpsc::U
     loop {
         app.take_dirty();
         app.sample_speed();
+        app.poll_music();
         // Sixel и iTerm2 рисуют поверх ячеек: сменившуюся картинку стирает только полная очистка
         let now = app.visible_image();
         if image != now && image.is_some() && app.image_needs_clear() {
@@ -514,7 +516,7 @@ async fn main_loop(app: &mut App, term: &mut Term, rx: &mut tokio::sync::mpsc::U
 
         // ждём событие; без фоновой работы просыпаемся раз в секунду и зря не рисуем
         let painting = app.editor.as_ref().is_some_and(|e| e.painting);
-        let nap = Duration::from_millis(if painting { 5 } else if app.animating() { 100 } else { 1000 });
+        let nap = Duration::from_millis(if painting { 5 } else if app.player.as_ref().is_some_and(|p| p.settling()) { 50 } else if app.animating() { 100 } else if app.player.as_ref().is_some_and(|p| p.running()) { 500 } else { 1000 });
         let next = tokio::select! {
             _ = &mut closed => return Ok(()),
             m = tokio::time::timeout(nap, rx.recv()) => m,
@@ -685,6 +687,7 @@ fn check(args: &Args) -> Result<()> {
     show("rclone", proc::first(&c.tools.rclone, &["rclone"]), tr!("нет сетевых и облачных хранилищ (g s)", "no network and cloud storage (g s)"));
     show("libreoffice", opener::libreoffice(c), tr!("документы откроет системная программа", "documents open in the system app"));
     show("ffprobe", proc::which("ffprobe"), tr!("нет сведений об аудио и видео (ffmpeg)", "no audio and video details (ffmpeg)"));
+    show("ffplay", proc::which("ffplay"), tr!("музыку откроет системная программа (ffmpeg)", "music opens in the system app (ffmpeg)"));
     show("ffmpegthumbnailer", proc::first("", &["ffmpegthumbnailer", "ffmpeg"]), tr!("нет кадров из видео", "no video thumbnails"));
     println!("{}", tr!("\nТерминал:", "\nTerminal:"));
     println!("  TERM={}", std::env::var("TERM").unwrap_or_default());

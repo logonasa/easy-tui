@@ -305,7 +305,9 @@ impl App {
 
     fn wheel(&mut self, at: Position, down: bool) {
         let a = &self.areas;
-        if a.runner.contains(at) {
+        if a.player.all.contains(at) {
+            self.wheel_player(at, down);
+        } else if a.runner.contains(at) {
             if let Some(r) = &self.runner {
                 r.scroll(!down);
             }
@@ -328,7 +330,9 @@ impl App {
         self.dnd_ready = false;
         self.press_at = at;
         let a = self.areas.clone();
-        if a.runner.contains(at) {
+        if a.player.all.contains(at) {
+            self.press_player(at);
+        } else if a.runner.contains(at) {
             self.focus = Focus::Runner;
         } else if let Some((i, r)) = a.panels.iter().find(|(_, r)| r.contains(at)) {
             self.active = *i;

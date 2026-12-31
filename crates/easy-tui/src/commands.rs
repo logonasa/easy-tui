@@ -299,6 +299,15 @@ impl App {
         }
     }
 
+    /// Правила раскладки по папкам: `tidy.toml` в редакторе.
+    pub fn edit_rules(&mut self) {
+        let Some(mut v) = opener::editor(&self.set.open) else {
+            return self.err(tr!("редактор не найден: задайте $EDITOR или editor в open.toml", "no editor found: set $EDITOR or editor in open.toml"));
+        };
+        v.push(self.set.dir.join("tidy.toml").display().to_string());
+        self.suspend = Some(Suspend::Command(v, self.set.dir.clone()));
+    }
+
     /// Файл клавиш изменился: новые клавиши действуют сразу.
     pub fn reload_keys(&mut self) {
         let now = keys_time(&self.set.dir);

@@ -7,10 +7,12 @@ use easy_tui_core::entry::human_size;
 use easy_tui_core::keymap::{Code, Key};
 #[cfg(unix)]
 use easy_tui_core::perms;
+use easy_tui_core::snapshot::{self, Change, Kind, Snap};
 use easy_tui_core::storage;
 use easy_tui_core::sums;
 use easy_tui_core::sync::{self, Diff, Report, Why};
 use easy_tui_core::tasks::{Job, Task};
+use easy_tui_core::tidy::{self, Plan};
 use easy_tui_core::usage::{self, Usage};
 use easy_tui_core::{tr, trf, CancellationToken};
 use crossterm::event::{MouseButton, MouseEventKind};
@@ -19,6 +21,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 /// Файлы и их размеры.
 pub type Items = Vec<(PathBuf, u64)>;
@@ -52,6 +55,10 @@ pub enum What {
     Dupes { groups: Vec<Group>, marks: HashSet<PathBuf>, progress: Arc<dupes::Progress> },
     Sync { dst: PathBuf, panels: (u64, u64), rows: Vec<(Diff, bool)>, report: Report, files: Arc<AtomicU64> },
     Clash(Pending),
+    /// Что изменилось с прошлого снимка; `new` — папка, какой она оказалась сейчас.
+    Snapshot { rows: Vec<Change>, since: Option<SystemTime>, new: Option<Arc<Snap>>, files: Arc<AtomicU64> },
+    /// Кого куда разложить; `off` — снятые галочки, `open` — раскрытые папки, `fresh` — вместе с недавними.
+    Tidy { plan: Plan, off: HashSet<PathBuf>, open: HashSet<String>, fresh: bool },
     #[cfg(unix)]
     Perms(Box<Perms>),
 }
@@ -91,6 +98,8 @@ pub enum Done {
     Sync(Result<Report, String>),
     Remove(bool, Items),
     Note(String, bool),
+    Snapshot(Option<SystemTime>, Vec<Change>, Arc<Snap>),
+    Tidy(Plan),
 }
 
 /// Ширина подписи и столбца в таблице прав.
@@ -113,6 +122,25 @@ pub fn dupe_rows(groups: &[Group]) -> Vec<(usize, Option<usize>)> {
     groups.iter().enumerate().flat_map(|(g, x)| std::iter::once((g, None)).chain((0..x.files.len()).map(move |i| (g, Some(i))))).collect()
 }
 
+/// Если отмечено хоть что-то, снимает все галочки, иначе ставит все.
+fn flip(v: &[tidy::Item], off: &mut HashSet<PathBuf>) {
+    if v.iter().any(|x| !off.contains(&x.path)) {
+        off.extend(v.iter().map(|x| x.path.clone()));
+    } else {
+        v.iter().for_each(|x| {
+            off.remove(&x.path);
+        });
+    }
+}
+
+/// Строки окна порядка: папка и файл в ней, `None` — сама папка.
+pub fn tidy_rows(plan: &Plan, open: &HashSet<String>) -> Vec<(usize, Option<usize>)> {
+    plan.groups.iter().enumerate().flat_map(|(g, x)| {
+        let n = if open.contains(&x.name) { x.items.len() } else { 0 };
+        std::iter::once((g, None)).chain((0..n).map(move |i| (g, Some(i))))
+    }).collect()
+}
+
 impl Tool {
     pub fn len(&self) -> usize {
         match &self.what {
@@ -121,6 +149,8 @@ impl Tool {
             What::Dupes { groups, .. } => groups.iter().map(|g| g.files.len() + 1).sum(),
             What::Sync { rows, .. } => rows.len(),
             What::Clash(p) => p.rows.len(),
+            What::Snapshot { rows, .. } => rows.len(),
+            What::Tidy { plan, open, .. } => tidy_rows(plan, open).len(),
             #[cfg(unix)]
             What::Perms(_) => 0,
         }
@@ -147,7 +177,8 @@ impl Tool {
                 Some((groups[g].files[i?].path.clone(), groups[g].size))
             }
             What::Sync { rows, .. } => rows.get(self.sel).map(|r| (self.base.join(&r.0.rel), r.0.size)),
-            What::Clash(_) => None,
+            What::Clash(_) | What::Tidy { .. } => None,
+            What::Snapshot { rows, .. } => rows.get(self.sel).map(|r| (self.base.join(&r.rel), r.size)),
             #[cfg(unix)]
             What::Perms(_) => None,
         }
@@ -176,6 +207,14 @@ impl Tool {
                     r.1 = !r.1;
                 }
             }
+            What::Tidy { plan, off, open, .. } => {
+                let Some((g, i)) = tidy_rows(plan, open).get(self.sel).copied() else { return };
+                let v = match i {
+                    Some(i) => &plan.groups[g].items[i..=i],
+                    None => &plan.groups[g].items[..],
+                };
+                flip(v, off);
+            }
             _ => {}
         }
     }
@@ -199,6 +238,10 @@ impl Tool {
                 if !on {
                     rows.iter_mut().for_each(|r| r.1 = false);
                 }
+            }
+            What::Tidy { plan, off, .. } => {
+                let v: Vec<_> = plan.groups.iter().flat_map(|g| g.items.clone()).collect();
+                flip(&v, off);
             }
             _ => {}
         }
@@ -344,6 +387,97 @@ impl App {
         });
     }
 
+    // ---- снимок папки ----
+
+    /// Первый раз запоминает папку, дальше показывает, что в ней с тех пор изменилось.
+    pub fn open_snapshot(&mut self) {
+        let dir = self.cwd();
+        let files = Arc::new(AtomicU64::new(0));
+        let what = What::Snapshot { rows: vec![], since: None, new: None, files: files.clone() };
+        let (gen, cancel) = self.open_tool(dir.clone(), true, what);
+        self.bg(move |tx| {
+            let note = |s, bad| {
+                let _ = tx.send(Msg::Tool(gen, Done::Note(s, bad)));
+                let _ = tx.send(Msg::Tool(gen, Done::Finished));
+            };
+            let Some(store) = snapshot::default_dir() else { return note("no home folder".into(), true) };
+            let new = match snapshot::take(&dir, &cancel, &files) {
+                Ok(s) => Arc::new(s),
+                Err(e) => return note(format!("{e:#}"), true),
+            };
+            match snapshot::load(&store, &dir) {
+                Ok(Some(old)) => {
+                    let rows = snapshot::compare(&old, &new);
+                    let _ = tx.send(Msg::Tool(gen, Done::Snapshot(Some(old.at), rows, new)));
+                }
+                // повреждённый снимок сам не заменяется: это решает человек клавишей s
+                Err(e) => {
+                    let _ = tx.send(Msg::Tool(gen, Done::Snapshot(None, vec![], new)));
+                    let _ = tx.send(Msg::Tool(gen, Done::Note(trf!("{e:#}. s — сделать новый", "{e:#}. Press s to take a new one"), true)));
+                }
+                Ok(None) => match snapshot::save(&store, &dir, &new) {
+                    Ok(()) => note(trf!("Папка запомнена, объектов: {}. Нажмите i n здесь же позже, и увидите, что изменилось.", "The folder is remembered, items: {}. Press i n here later to see what has changed.", new.items.len()), false),
+                    Err(e) => note(format!("{e:#}"), true),
+                },
+            }
+        });
+    }
+
+    // ---- порядок ----
+
+    pub fn open_tidy(&mut self, fresh: bool) {
+        let (dir, set) = (self.cwd(), self.set.dir.clone());
+        let what = What::Tidy { plan: Plan::default(), off: HashSet::new(), open: HashSet::new(), fresh };
+        let (gen, cancel) = self.open_tool(dir.clone(), true, what);
+        self.bg(move |tx| {
+            let r = tidy::rules(&set).and_then(|r| tidy::plan(&dir, &r, chrono::Local::now().date_naive(), fresh, &cancel));
+            let d = match r {
+                Ok(p) => Done::Tidy(p),
+                Err(e) => {
+                    let _ = tx.send(Msg::Tool(gen, Done::Finished));
+                    Done::Note(trf!("{e:#}. e — исправить", "{e:#}. Press e to fix"), true)
+                }
+            };
+            let _ = tx.send(Msg::Tool(gen, d));
+        });
+    }
+
+    fn tidy_key(&mut self, t: &mut Tool, k: Key) -> bool {
+        let What::Tidy { plan, off, open, fresh } = &mut t.what else { return true };
+        let row = tidy_rows(plan, open).get(t.sel).copied();
+        match (k.code, row) {
+            (Code::Right | Code::Char('l'), Some((g, _))) => {
+                open.insert(plan.groups[g].name.clone());
+            }
+            (Code::Left | Code::Char('h'), Some((g, _))) => {
+                open.remove(&plan.groups[g].name);
+                t.sel = tidy_rows(plan, open).iter().position(|r| *r == (g, None)).unwrap_or(0);
+            }
+            (Code::Char('n'), _) if !t.busy => {
+                let fresh = !*fresh;
+                self.open_tidy(fresh);
+                return false;
+            }
+            (Code::Char('e'), _) => {
+                self.edit_rules();
+                return false;
+            }
+            (Code::Enter, _) if !t.busy => {
+                let v: Vec<_> = plan.groups.iter().flat_map(|g| &g.items).filter(|i| !off.contains(&i.path)).map(|i| (i.path.clone(), i.folder.clone())).collect();
+                if v.is_empty() {
+                    t.note = Some((tr!("раскладывать нечего", "nothing to sort").into(), true));
+                    return true;
+                }
+                self.say(trf!("раскладываю, файлов: {}. Вернуть всё как было — u", "sorting, files: {}. Press u to put everything back", v.len()));
+                self.pm().sel.clear();
+                self.submit(Job::Tidy(v));
+                return false;
+            }
+            _ => {}
+        }
+        true
+    }
+
     // ---- права ----
 
     #[cfg(not(unix))]
@@ -475,7 +609,7 @@ impl App {
             Code::Home => t.by(isize::MIN / 2),
             Code::End => t.by(isize::MAX / 2),
             Code::Char(' ') | Code::Left | Code::Right if matches!(t.what, What::Clash(_)) => t.change(k.code == Code::Left),
-            Code::Char(' ') if matches!(t.what, What::Dupes { .. } | What::Sync { .. }) => {
+            Code::Char(' ') if matches!(t.what, What::Dupes { .. } | What::Sync { .. } | What::Tidy { .. }) => {
                 t.toggle();
                 t.by(1);
             }
@@ -487,6 +621,9 @@ impl App {
     }
 
     fn tool_action(&mut self, t: &mut Tool, k: Key) -> bool {
+        if matches!(t.what, What::Tidy { .. }) {
+            return self.tidy_key(t, k);
+        }
         let cur = t.current();
         match (&mut t.what, k.code) {
             (What::Usage { .. }, Code::Enter | Code::Right | Code::Char('l')) => return self.usage_enter(t),
@@ -578,6 +715,25 @@ impl App {
                     self.submit(Job::Sync(v));
                     return false;
                 }
+            }
+            (What::Snapshot { rows, .. }, Code::Enter) => {
+                if let (Some((p, _)), Some(r)) = (cur, rows.get(t.sel)) {
+                    if p.symlink_metadata().is_ok() {
+                        self.jump(p);
+                        return false;
+                    }
+                    let gone = r.kind == Kind::Gone;
+                    t.note = Some((if gone { tr!("этого больше нет: снимок хранит только имена, вернуть файл он не может", "this is gone: a snapshot keeps names only and cannot bring the file back") } else { tr!("этого уже нет", "this is already gone") }.into(), true));
+                }
+            }
+            (What::Snapshot { new: Some(new), .. }, Code::Char('s')) => {
+                let (new, dir) = (new.clone(), t.base.clone());
+                self.bg(move |tx| {
+                    let r = snapshot::default_dir().map_or(Ok(()), |d| snapshot::save(&d, &dir, &new));
+                    let _ = tx.send(Msg::Did(r.map(|_| None).map_err(|e| format!("{e:#}"))));
+                });
+                self.say(tr!("новый снимок сделан, дальше сравниваю с ним", "a new snapshot is taken, changes are now counted from it"));
+                return false;
             }
             _ => {}
         }
@@ -719,6 +875,14 @@ impl App {
                     Err(e) => t.note = Some((e, true)),
                 }
             }
+            (What::Snapshot { rows, since, new, .. }, Done::Snapshot(at, v, n)) => {
+                (*since, *rows, *new) = (at, v, Some(n));
+                t.busy = false;
+            }
+            (What::Tidy { plan, .. }, Done::Tidy(p)) => {
+                *plan = p;
+                t.busy = false;
+            }
             (_, Done::Remove(trash, items)) => self.start_remove(&mut t, trash, items),
             (_, Done::Finished) => t.busy = false,
             (_, Done::Note(s, bad)) => t.note = Some((s, bad)),
@@ -771,6 +935,14 @@ impl App {
                         // галочка в начале строки или повторный щелчок по строке
                         What::Dupes { .. } | What::Sync { .. } if x < 6 || again => t.toggle(),
                         What::Clash(_) if again || crate::paste::on_button(&t, x) => t.change(false),
+                        What::Tidy { .. } if x < 6 => t.toggle(),
+                        // щелчок по папке раскрывает её, ещё один — сворачивает
+                        What::Tidy { plan, open, .. } => {
+                            if let Some((g, None)) = tidy_rows(plan, open).get(i).copied() {
+                                let code = if open.contains(&plan.groups[g].name) { Code::Left } else { Code::Right };
+                                self.tidy_key(&mut t, Key { code, ctrl: false, alt: false, shift: false });
+                            }
+                        }
                         What::Usage { .. } if again => keep = self.usage_enter(&mut t),
                         _ => {}
                     }

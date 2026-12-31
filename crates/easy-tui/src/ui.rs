@@ -1,10 +1,10 @@
 //! Отрисовка. Рисуются только видимые строки, поэтому размер каталога на скорость не влияет.
 use easy_tui_core::{lang, tr, trashcan, trf};
-use crate::app::{Grep, App, Finder, Focus, Modal, Purpose, RunnerView, Section};
+use crate::app::{App, Finder, Focus, Modal, Purpose, RunnerView, Section};
 use crate::commands::Help;
 use crate::drag::{Origin, Place};
 use crate::edit::Edit;
-use crate::search::Hit;
+use crate::docs::Spot;
 use crate::icons::Icons;
 use crate::markdown::fit;
 use crate::places::Frequent;
@@ -498,7 +498,7 @@ fn preview(f: &mut Frame, a: &mut App, r: Rect) {
 }
 
 /// Прокручивает превью к строке, найденной поиском, и возвращает её место для подсветки.
-/// Там, где нет номеров строк (Markdown, документы), превью остаётся в начале.
+/// Там, где нет номеров строк (Markdown), превью остаётся в начале.
 fn reveal(a: &mut App, v: &crate::preview::Preview, h: usize) -> Option<std::ops::Range<usize>> {
     let here = a.preview_ready() && a.preview_key.as_ref().map(|k| &k.path) == a.reveal.as_ref().map(|r| &r.0);
     let r = a.reveal.as_mut()?;
@@ -508,8 +508,11 @@ fn reveal(a: &mut App, v: &crate::preview::Preview, h: usize) -> Option<std::ops
         }
         return None;
     }
-    let num = r.1.to_string();
-    let is_it = |i: &usize| v.rows[*i].skip > 0 && v.lines[*i].spans.first().is_some_and(|s| s.content.trim() == num);
+    let is_it = |i: &usize| match r.1 {
+        Spot::Line(n) => v.rows[*i].skip > 0 && v.lines[*i].spans.first().is_some_and(|s| s.content.trim() == n.to_string()),
+        Spot::Para(n) | Spot::Slide(_, n) => v.rows[*i].line as usize + 1 == n,
+        Spot::Page(_) => false, // страница уже открыта
+    };
     let at = (0..v.rows.len()).find(is_it).map(|i| v.span(v.rows[i].line));
     if let Some(at) = at.as_ref().filter(|_| !r.2) {
         a.preview_scroll = at.start.saturating_sub(h / 3).min(v.lines.len().saturating_sub(h));
@@ -644,6 +647,13 @@ pub fn edit_line(f: &mut Frame, r: Rect, label: &str, e: &Edit, focus: bool, sec
 fn footer(f: &mut Frame, a: &App, r: Rect) {
     let p = &a.pal;
     f.render_widget(Block::new().style(Style::new().bg(p.panel_alt)), r);
+    let mut r = r;
+    if let Some(h) = crate::HOST.get() {
+        let s = format!(" {} ", fit(h, h.width().min((r.width / 4) as usize)));
+        let w = (s.width() as u16).min(r.width);
+        f.render_widget(Line::styled(s, Style::new().fg(p.bg).bg(p.by_name(h)).add_modifier(Modifier::BOLD)), Rect { width: w, ..r });
+        r = Rect { x: r.x + w, width: r.width - w, ..r };
+    }
     if let Some(Modal::Input { edit, purpose, .. }) = &a.modal {
         let l = match purpose {
             Purpose::Filter => tr!(" Фильтр: ", " Filter: "),
@@ -733,7 +743,7 @@ pub fn row(r: Rect, n: u16) -> Rect {
     Rect { y: r.y + n.min(r.height.saturating_sub(1)), height: r.height.min(1), ..r }
 }
 
-fn list(f: &mut Frame, r: Rect, items: &[String], sel: Option<usize>, p: &Palette) {
+pub fn list(f: &mut Frame, r: Rect, items: &[String], sel: Option<usize>, p: &Palette) {
     let h = r.height as usize;
     let off = window(sel.unwrap_or(0), h, items.len());
     for (i, s) in items.iter().enumerate().skip(off).take(h) {
@@ -762,8 +772,11 @@ fn modal(f: &mut Frame, a: &mut App, area: Rect) {
         Modal::Help(h) => help(f, a, area, h),
         Modal::Frequent(x) => frequent(f, a, area, x),
         Modal::Diff(d) => crate::diff::draw(f, a, area, d),
+        Modal::Versions(v) => crate::versions::draw(f, a, area, v),
         Modal::Task { id, scroll } => crate::tasks_ui::details(f, a, area, *id, scroll),
         Modal::Limit(l) => crate::tasks_ui::limits(f, a, area, l),
+        Modal::Holders(h) => crate::drives::draw_holders(f, a, area, h),
+        Modal::Drive(c) => crate::drives::draw_choice(f, a, area, c),
         Modal::Archive { path, sel } => {
             let n = clean(&path.file_name().unwrap_or_default().to_string_lossy());
             let r = popup(f, area, 56, 5, &n, tr!("Enter — выбрать, Esc — отмена", "Enter to select, Esc to cancel"), &p);
@@ -847,9 +860,10 @@ fn modal(f: &mut Frame, a: &mut App, area: Rect) {
             list(f, Rect { y: r.y + 1, height: r.height.saturating_sub(1), ..r }, items, *sel, &p);
         }
         Modal::Find(x) => finder(f, a, area, x),
-        Modal::Grep(x) => grep(f, a, area, x),
+        Modal::Grep(x) => crate::grep::draw(f, a, area, x),
         Modal::Stores(x) => stores(f, a, area, x),
         Modal::Tool(x) => crate::tools_ui::draw(f, a, area, x),
+        Modal::Convert(x) => crate::convert::draw(f, a, area, x),
     }
     a.modal = Some(m);
 }
@@ -901,68 +915,6 @@ fn finder(f: &mut Frame, a: &App, area: Rect, x: &Finder) {
         top = 2;
     }
     list(f, Rect { y: r.y + top, height: r.height.saturating_sub(top), ..r }, &x.shown, Some(x.sel), p);
-}
-
-/// Поиск текста внутри файлов: запрос сверху, под ним найденные строки.
-fn grep(f: &mut Frame, a: &App, area: Rect, x: &Grep) {
-    let p = &a.pal;
-    let w = area.width.saturating_sub(6).max(100);
-    let n = x.files.load(std::sync::atomic::Ordering::Relaxed);
-    let found = trf!("строк: {} · файлов просмотрено: {n}", "lines: {} · files searched: {n}", x.hits.len());
-    let bottom = match (x.edit.text.is_empty(), x.busy) {
-        (true, _) => tr!("Esc — закрыть", "Esc to close").into(),
-        (_, true) => trf!("{found} · ищу {}", "{found} · searching {}", SPIN[a.anim % 8]),
-        _ if x.hits.is_empty() => found,
-        _ => trf!("{found} · ↑↓ и Enter — перейти к строке", "{found} · ↑↓ and Enter to go to a line"),
-    };
-    let place = short_path(&x.base.display().to_string(), (w as usize).min(area.width as usize) / 2);
-    let r = popup(f, area, w, area.height * 3 / 4, &trf!("Поиск текста в файлах из {place}", "Search inside files in {place}"), &bottom, p);
-    edit_line(f, row(r, 0), tr!("Найти: ", "Find: "), &x.edit, true, false, p);
-    let muted = |s: &str| Line::styled(s.to_string(), Style::new().fg(p.muted));
-    if x.edit.text.is_empty() {
-        for (i, s) in [
-            tr!("Печатайте — строки с этим текстом появятся здесь сами.", "Start typing: matching lines appear here as you type."),
-            tr!("Поиск идёт внутри всех файлов этой папки и вложенных в неё.", "Searches inside every file in this folder and its subfolders."),
-            tr!("Строчными буквами — без учёта регистра. Можно регулярное выражение: error|warning", "Lowercase ignores case. Regular expressions work: error|warning"),
-        ]
-        .iter()
-        .enumerate()
-        {
-            put(f, r, i + 2, muted(s));
-        }
-        return;
-    }
-    let note = x.note.as_deref().or((x.busy && x.hits.is_empty()).then_some(tr!("ищу…", "searching…")));
-    if let Some(s) = note {
-        f.render_widget(Line::styled(s.to_string(), Style::new().fg(p.orange)), row(r, 1));
-    }
-    let body = Rect { y: r.y + 2, height: r.height.saturating_sub(2), ..r };
-    let off = window(x.sel, body.height as usize, x.hits.len());
-    for (i, h) in x.hits.iter().enumerate().skip(off).take(body.height as usize) {
-        put(f, body, i - off, hit_line(h, i == x.sel, body.width as usize, p));
-    }
-}
-
-/// `путь:строка текст` с подсветкой найденного.
-fn hit_line(h: &Hit, on: bool, w: usize, p: &Palette) -> Line<'static> {
-    let bg = Style::new().bg(if on { p.cursor } else { p.panel });
-    let path = short_path(&clean(&h.path), (w / 3).max(16));
-    let num = format!(":{} ", h.line);
-    let room = w.saturating_sub(2 + path.width() + num.width());
-    let (a, b) = h.mark;
-    // найденное должно быть видно, даже если оно далеко в строке
-    let from = if h.text.chars().take(b).collect::<String>().width() > room { a.saturating_sub(room / 3) } else { 0 };
-    let text: Vec<char> = fit(&h.text.chars().skip(from).collect::<String>(), room).chars().collect();
-    let (a, b) = (a.saturating_sub(from).min(text.len()), b.saturating_sub(from).min(text.len()));
-    let part = |r: std::ops::Range<usize>| text[r].iter().collect::<String>();
-    Line::from(vec![
-        Span::styled(if on { "> " } else { "  " }, bg.fg(p.yellow)),
-        Span::styled(path, bg.fg(p.aqua)),
-        Span::styled(num, bg.fg(p.muted)),
-        Span::styled(part(0..a), bg.fg(p.fg)),
-        Span::styled(part(a..b), bg.fg(p.orange).add_modifier(Modifier::BOLD)),
-        Span::styled(part(b..text.len()), bg.fg(p.fg)),
-    ])
 }
 
 fn help(f: &mut Frame, a: &App, area: Rect, h: &mut Help) {

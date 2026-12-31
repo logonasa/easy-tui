@@ -428,7 +428,11 @@ impl App {
             Some(Modal::Help(_)) => return self.help_mouse(k, at),
             Some(Modal::Frequent(_)) => return self.frequent_mouse(k, at),
             Some(Modal::Diff(_)) => return self.diff_mouse(k),
+            Some(Modal::Versions(_)) => return self.versions_mouse(k, at),
+            Some(Modal::Grep(_)) => return self.grep_mouse(k, at),
+            Some(Modal::Convert(_)) => return self.convert_mouse(k, at),
             Some(Modal::Limit(_)) => return self.limit_mouse(k, at),
+            Some(Modal::Holders(_) | Modal::Drive(_)) => return self.drive_mouse(k, at),
             Some(Modal::Task { .. }) => {
                 if k == MouseEventKind::Down(MouseButton::Left) {
                     self.press_task(at);

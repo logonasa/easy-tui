@@ -20,14 +20,20 @@ pub fn about(t: &Task, uploading: bool) -> Option<Notice> {
             let why = e.lines().next().unwrap_or("").to_string();
             return Some(Notice { title: tr!("easy-tui: ошибка", "easy-tui: error").into(), body: format!("{}: {why}", t.title) });
         }
+        Status::Interrupted(e) => {
+            let body = trf!("{}: {e}. Копирование можно продолжить", "{}: {e}. You can resume the copy", t.title);
+            return Some(Notice { title: tr!("easy-tui: копирование прервано", "easy-tui: copy interrupted").into(), body });
+        }
         Status::Done => match t.kind {
             Kind::Copy => tr!("скопировано", "copied"),
             Kind::Move => tr!("перемещено", "moved"),
             Kind::Trash => tr!("в корзине", "moved to trash"),
             Kind::Delete => tr!("удалено", "deleted"),
             Kind::Compress => tr!("архив готов", "archive ready"),
+            Kind::Convert => tr!("преобразовано", "converted"),
             Kind::Extract => tr!("распаковано", "extracted"),
             Kind::Undo => tr!("действие отменено", "undone"),
+            Kind::Test => tr!("накопитель исправен", "the drive is fine"),
             Kind::Restore => tr!("возвращено из корзины", "restored from the trash"),
             #[cfg(unix)]
             Kind::Perms => tr!("права изменены", "permissions changed"),

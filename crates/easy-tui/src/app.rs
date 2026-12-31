@@ -27,7 +27,10 @@ use easy_tui_core::archive::{self, Compress, Extract, ExtractTo};
 use easy_tui_core::config::{RunMode, Settings};
 use easy_tui_core::entry::{self, Entry, Sort, SortBy};
 use easy_tui_core::fsops::Conflict;
-use easy_tui_core::eject::Drive;
+use easy_tui_core::eject::{Drive, Refusal};
+use easy_tui_core::holders::Holder;
+use easy_tui_core::resume::{self, Trail};
+use crate::drives::{Again, Choice, Holding};
 use easy_tui_core::folders::Folder;
 use easy_tui_core::keymap::{info, Action, Bind, Code, Key, Step};
 use easy_tui_core::places::{self, Place};
@@ -40,10 +43,13 @@ use easy_tui_core::tasks::{Job, Kind, Manager, Options, Status, Task};
 use easy_tui_core::{proc, rename, CancellationToken};
 use ratatui::layout::{Position, Rect};
 use crate::drag::{Drag, Press};
-use crate::search::Hit;
+use crate::docs::Spot;
+use crate::grep::{Grep, Near};
+use crate::search::Found;
+use crate::versions::{self, Versions};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::runtime::Handle;
@@ -63,8 +69,9 @@ pub enum Msg {
     Walked(u64, bool),
     Matched(u64, usize, Vec<String>),
     /// Поиск текста: строки очередного файла и завершение с замечанием.
-    Hits(u64, Vec<Hit>),
-    HitsDone(u64, Option<String>),
+    Found(u64, Found),
+    FoundAll(u64, Option<String>),
+    Near(u64, Near),
     /// Быстрая операция закончилась: текст ошибки или файл, на который встать.
     Did(Result<Option<PathBuf>, String>),
     Launch(PathBuf, Launch),
@@ -76,10 +83,17 @@ pub enum Msg {
     Mounted { panel: u64, path: PathBuf, tried: bool, result: Result<bool, Option<String>> },
     Folders(u64, Vec<Folder>),
     Diff(u64, Result<diff::Outcome, String>),
+    Versions(u64, versions::Load),
+    Restored(Result<(PathBuf, String), String>),
     KeysChanged,
     /// Что спросить перед извлечением; чем оно закончилось.
     EjectAsk(Result<(String, Drive), String>),
-    Ejected(String, Result<(), String>),
+    Ejected(String, Drive, Result<(), Refusal>),
+    Holders(Vec<PathBuf>, Again, Vec<Holder>),
+    HolderClosed(Holder, Result<bool, String>),
+    DriveAsk(Choice),
+    /// Копирования, прерванные в прошлый раз.
+    Unfinished(Vec<Trail>),
     /// Приняты файлы из другого окна.
     Dropped { dest: PathBuf, items: Vec<PathBuf>, staging: Option<PathBuf> },
     TypePaths(Vec<PathBuf>),
@@ -88,6 +102,7 @@ pub enum Msg {
     Store(u64, stores::Done),
     /// Окно инструмента: номер окна и что произошло.
     Tool(u64, tools::Done),
+    Convert(u64, crate::convert::Load),
     /// Что можно отменить после быстрой операции.
     Undoable(Undo),
     Git(u64, PathBuf, Option<git::Status>, Duration),
@@ -172,28 +187,6 @@ pub enum Yes {
     Receive(std::sync::mpsc::Sender<bool>),
 }
 
-/// Окно поиска текста внутри файлов.
-pub struct Grep {
-    pub edit: Edit,
-    pub base: PathBuf,
-    pub hits: Vec<Hit>,
-    pub sel: usize,
-    /// Поиск ещё идёт.
-    pub busy: bool,
-    pub note: Option<String>,
-    pub files: Arc<AtomicUsize>,
-    /// Показаны ещё прежние строки: новый запрос пока ничего не дал.
-    old: bool,
-    cancel: CancellationToken,
-    gen: u64,
-}
-
-impl Drop for Grep {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-    }
-}
-
 pub struct Finder {
     pub title: String,
     pub edit: Edit,
@@ -224,18 +217,23 @@ pub enum Modal {
     Extract { archives: Vec<PathBuf>, dest: PathBuf, to: ExtractTo, overwrite: bool, password: Edit, field: usize, note: String },
     GoTo { edit: Edit, items: Vec<String>, sel: Option<usize>, gen: u64 },
     Find(Finder),
-    Grep(Grep),
+    Grep(Box<Grep>),
     Text { title: String, text: String, scroll: usize },
     Exec { path: PathBuf, sel: usize },
     Drop { items: Vec<PathBuf>, dest: PathBuf, sel: usize, at: Position },
     Archive { path: PathBuf, sel: usize },
     Frequent(Box<Frequent>),
     Diff(Box<Diff>),
+    Versions(Box<Versions>),
     /// Подробности операции.
     Task { id: u64, scroll: usize },
     Limit(Box<Limit>),
+    Holders(Box<Holding>),
+    /// Какую проверку накопителя начать.
+    Drive(Choice),
     Stores(Box<Stores>),
     Tool(Box<Tool>),
+    Convert(Box<crate::convert::Convert>),
 }
 
 /// Работа, для которой TUI должен на время отдать терминал.
@@ -255,6 +253,8 @@ pub type Serving = (std::sync::mpsc::Sender<i64>, CancellationToken, Arc<std::sy
 pub struct Areas {
     pub screen: Rect,
     pub menu: Rect,
+    /// Первая видимая строка меню.
+    pub menu_top: usize,
     pub sidebar: Rect,
     pub side_offset: usize,
     pub panels: Vec<(usize, Rect)>,
@@ -278,7 +278,7 @@ pub struct App {
     pub pal: Palette,
     pub icons: Icons,
     pub tx: UnboundedSender<Msg>,
-    rt: Handle,
+    pub rt: Handle,
     pub panels: Vec<Panel>,
     pub active: usize,
     next_id: u64,
@@ -319,9 +319,10 @@ pub struct App {
     /// Какую строку содержимого вернуть наверх, когда превью пересчитается под новую ширину.
     keep_line: Option<u32>,
     /// Найденная строка: файл, номер, прокручено ли к ней превью.
-    pub reveal: Option<(PathBuf, usize, bool)>,
-    last_grep: String,
-    page: (PathBuf, usize),
+    pub reveal: Option<(PathBuf, Spot, bool)>,
+    pub last_grep: String,
+    pub docs: Arc<crate::docs::Cache>,
+    pub page: (PathBuf, usize),
     preview_cancel: CancellationToken,
     pub cache: Vec<(preview::Key, Arc<Preview>)>,
     dir_sizes: HashMap<PathBuf, (Option<SystemTime>, u64)>,
@@ -444,6 +445,7 @@ impl App {
             workers: set.config.workers,
             verify_content: set.config.verify_content,
             seven_zip: archive::find_7z(&set.config.tools.seven_zip),
+            copies: resume::default_dir(),
         };
         let tasks = Manager::new(opts, move |k| {
             let _ = t.send(Msg::Task(k));
@@ -491,6 +493,7 @@ impl App {
             keep_line: None,
             reveal: None,
             last_grep: String::new(),
+            docs: Default::default(),
             page: (PathBuf::new(), 0),
             preview_cancel: CancellationToken::new(),
             cache: vec![],
@@ -790,7 +793,9 @@ impl App {
             return;
         };
         if self.page.0 != path {
-            self.page = (path.clone(), 0);
+            // поиск мог привести на определённую страницу
+            let page = self.reveal.as_ref().filter(|r| r.0 == path && !r.2).map_or(0, |r| if let Spot::Page(n) = r.1 { n - 1 } else { 0 });
+            self.page = (path.clone(), page);
         }
         // к найденной строке ведёт обычное превью: в конце журнала её может не быть
         let found = self.reveal.as_ref().is_some_and(|r| r.0 == path);
@@ -976,6 +981,7 @@ impl App {
             }
             Msg::Store(gen, d) => self.on_store(gen, d),
             Msg::Tool(gen, d) => self.on_tool(gen, d),
+            Msg::Convert(gen, l) => self.on_convert(gen, l),
             Msg::Undoable(s) => self.remember(vec![s], 0),
             Msg::Stamp(gen, s) => {
                 if let Some(c) = self.clip.as_mut().filter(|c| c.gen == gen) {
@@ -1021,16 +1027,9 @@ impl App {
                 }
                 self.rematch();
             }
-            Msg::Hits(g, h) => self.on_hits(g, h),
-            Msg::HitsDone(g, note) => {
-                self.on_hits(g, vec![]);
-                if let Some(Modal::Grep(x)) = self.modal.as_mut() {
-                    if x.gen == g {
-                        x.busy = false;
-                        x.note = note;
-                    }
-                }
-            }
+            Msg::Found(g, f) => self.on_found(g, Some(f), None),
+            Msg::FoundAll(g, note) => self.on_found(g, None, note),
+            Msg::Near(g, n) => self.on_near(g, n),
             Msg::Matched(g, total, v) => {
                 if let Some(Modal::Find(f)) = &mut self.modal {
                     if f.gen == g {
@@ -1058,9 +1057,23 @@ impl App {
             Msg::Mounted { panel, path, tried, result } => self.on_mounted(panel, path, tried, result),
             Msg::Folders(gen, v) => self.on_folders(gen, v),
             Msg::Diff(gen, r) => self.on_diff(gen, r),
+            Msg::Versions(gen, l) => self.on_versions(gen, l),
+            Msg::Restored(r) => self.on_restored(r),
             Msg::KeysChanged => self.reload_keys(),
             Msg::EjectAsk(r) => self.ask_eject(r),
-            Msg::Ejected(name, r) => self.on_ejected(name, r),
+            Msg::Ejected(name, d, r) => self.on_ejected(name, d, r),
+            Msg::Holders(paths, again, rows) => self.on_holders(paths, again, rows),
+            Msg::HolderClosed(h, r) => self.on_holder_closed(h, r),
+            Msg::DriveAsk(c) => {
+                if self.modal.is_none() {
+                    self.modal = Some(Modal::Drive(c));
+                }
+            }
+            Msg::Unfinished(v) => {
+                let n = v.len();
+                v.into_iter().for_each(|t| self.tasks.adopt(t));
+                self.say(trf!("прерванных копирований: {n}. Продолжить — P, затем Space", "interrupted copies: {n}. To resume press P, then Space"));
+            }
             Msg::Say(s) => {
                 if self.receiving.is_some() {
                     self.say(s);
@@ -1133,7 +1146,9 @@ impl App {
                 }
                 let first = e.lines().next().unwrap_or("").to_string();
                 self.err(format!("{}: {first}", t.title));
+                self.held_after(&t);
             }
+            Status::Interrupted(e) => self.err(trf!("{}: {e}. Продолжить — P, затем Space", "{}: {e}. To resume press P, then Space", t.title)),
             Status::Running | Status::Queued => return,
             _ => {}
         }
@@ -1616,6 +1631,10 @@ impl App {
             Action::Duplicates => self.open_dupes(),
             Action::Permissions => self.open_perms(),
             Action::Diff => self.open_diff(),
+            Action::Versions => self.open_versions(),
+            Action::Snapshot => self.open_snapshot(),
+            Action::Tidy => self.open_tidy(false),
+            Action::Convert => self.open_convert(),
             Action::CopyPath => {
                 let v: Vec<String> = self.panel().targets().iter().map(|p| p.display().to_string()).collect();
                 self.copy_text(&v.join("\n"), tr!("путь скопирован", "path copied"));
@@ -1753,6 +1772,8 @@ impl App {
             }
             Action::EditKeys => self.edit_keys(),
             Action::Eject => self.open_eject(),
+            Action::WhoHolds => self.who_holds(),
+            Action::DriveTest => self.open_drive_test(),
             Action::Help => self.open_help(),
             Action::Quit => {
                 let n = self.tasks.active();
@@ -1764,7 +1785,12 @@ impl App {
                 } else if n == 0 {
                     self.quit = true;
                 } else {
-                    let lines = self.tasks.tasks.iter().filter(|t| t.active()).map(|t| t.title.clone()).collect();
+                    let on = || self.tasks.tasks.iter().filter(|t| t.active());
+                    let mut lines: Vec<String> = on().map(|t| t.title.clone()).collect();
+                    if on().any(|t| t.in_bytes() && matches!(t.kind, Kind::Copy | Kind::Move)) {
+                        lines.push(String::new());
+                        lines.push(tr!("Копирование можно будет продолжить после запуска.", "You can resume copying next time.").into());
+                    }
                     self.modal = Some(Modal::Confirm { title: trf!("Прервать операции ({n}) и выйти", "Cancel operations ({n}) and quit"), lines, yes: Yes::Quit });
                 }
             }
@@ -1963,70 +1989,6 @@ impl App {
         });
     }
 
-    /// Окно поиска текста. Прошлый запрос подставлен и выделен: можно продолжить или сразу печатать новый.
-    fn open_grep(&mut self) {
-        let n = self.last_grep.chars().count();
-        self.modal = Some(Modal::Grep(Grep {
-            edit: Edit::selected(&self.last_grep, n),
-            base: self.cwd(),
-            hits: vec![],
-            sel: 0,
-            busy: false,
-            note: None,
-            files: Default::default(),
-            old: false,
-            cancel: CancellationToken::new(),
-            gen: 0,
-        }));
-        self.start_grep(Duration::ZERO);
-    }
-
-    /// Начинает поиск заново. Пауза нужна, чтобы не искать на каждую букву.
-    fn start_grep(&mut self, pause: Duration) {
-        self.gen += 1;
-        let gen = self.gen;
-        let Some(Modal::Grep(g)) = &mut self.modal else { return };
-        g.cancel.cancel();
-        g.gen = gen;
-        g.note = None;
-        g.old = true;
-        let q = g.edit.get();
-        self.last_grep = q.clone();
-        g.busy = !q.is_empty();
-        if q.is_empty() {
-            g.hits.clear();
-            return;
-        }
-        g.cancel = CancellationToken::new();
-        g.files = Default::default();
-        let (base, cancel, files, tx) = (g.base.clone(), g.cancel.clone(), g.files.clone(), self.tx.clone());
-        let rt = self.rt.clone();
-        self.rt.spawn(async move {
-            tokio::time::sleep(pause).await;
-            if cancel.is_cancelled() {
-                return;
-            }
-            rt.spawn_blocking(move || {
-                let note = crate::search::run(&base, &q, &cancel, &files, &|h| {
-                    let _ = tx.send(Msg::Hits(gen, h));
-                });
-                let _ = tx.send(Msg::HitsDone(gen, note));
-            });
-        });
-    }
-
-    fn on_hits(&mut self, gen: u64, h: Vec<Hit>) {
-        let Some(Modal::Grep(g)) = &mut self.modal else { return };
-        if g.gen != gen {
-            return;
-        }
-        if std::mem::take(&mut g.old) {
-            g.hits.clear();
-            g.sel = 0;
-        }
-        g.hits.extend(h);
-    }
-
     fn rematch(&mut self) {
         let Some(Modal::Find(f)) = &mut self.modal else { return };
         if f.matching || !f.stale {
@@ -2117,17 +2079,30 @@ impl App {
             return;
         }
         // команда из F1 может открыть своё окно: оно важнее закрывающегося
+        let mut query = None;
         let rest = match &mut m {
             Modal::Help(h) if k.code != Code::Esc => Some(self.help_key(h, raw, k)),
             Modal::Frequent(w) if k.code != Code::Esc => Some(self.frequent_key(w, raw, k)),
             Modal::Diff(d) => Some(self.diff_key(d, k)),
-            Modal::Task { id, scroll } => Some(self.details_key(*id, scroll, k)),
+            Modal::Versions(v) => Some(self.versions_key(v, k)),
+            Modal::Grep(g) => {
+                query = Some(g.edit.get());
+                Some(self.grep_key(g, raw, k))
+            }
+            Modal::Task { id, scroll } => Some(self.details_key(id, scroll, k)),
             Modal::Limit(l) => Some(self.limit_key(l, raw, k)),
+            Modal::Holders(h) => Some(self.holders_key(h, k)),
+            Modal::Drive(c) => Some(self.drive_key(c, k)),
+            Modal::Convert(c) => Some(self.convert_key(c, k)),
             _ => None,
         };
         if let Some(keep) = rest {
             if keep {
                 self.modal = Some(m);
+                match query {
+                    Some(q) => self.grep_moved(&q),
+                    None => self.versions_moved(),
+                }
             }
             return;
         }
@@ -2148,7 +2123,7 @@ impl App {
         let enter = k.code == Code::Enter;
         let mut changed = false;
         match &mut m {
-            Modal::Stores(_) | Modal::Tool(_) | Modal::Help(_) | Modal::Frequent(_) | Modal::Diff(_) | Modal::Task { .. } | Modal::Limit(_) => {} // обработано выше
+            Modal::Stores(_) | Modal::Tool(_) | Modal::Help(_) | Modal::Frequent(_) | Modal::Diff(_) | Modal::Versions(_) | Modal::Grep(_) | Modal::Task { .. } | Modal::Limit(_) | Modal::Holders(_) | Modal::Drive(_) | Modal::Convert(_) => {} // обработано выше
             Modal::Archive { path, sel } => {
                 let pick = match k.code {
                     Code::Up | Code::Char('k') => {
@@ -2312,29 +2287,6 @@ impl App {
                 }
                 _ => changed = edit.key(raw),
             },
-            Modal::Grep(g) => {
-                let last = g.hits.len().saturating_sub(1);
-                match k.code {
-                    Code::Down => g.sel = (g.sel + 1).min(last),
-                    Code::Up => g.sel = g.sel.saturating_sub(1),
-                    Code::PageDown => g.sel = (g.sel + 10).min(last),
-                    Code::PageUp => g.sel = g.sel.saturating_sub(10),
-                    Code::Enter => {
-                        // пока новый запрос ничего не нашёл, под курсором строка от прежнего
-                        if let Some(h) = g.hits.get(g.sel).filter(|_| !g.old) {
-                            let p = g.base.join(&h.path);
-                            self.reveal = Some((p.clone(), h.line, false));
-                            self.jump(p);
-                            return;
-                        }
-                    }
-                    _ => {
-                        let was = g.edit.get();
-                        g.edit.key(raw);
-                        changed = g.edit.get() != was;
-                    }
-                }
-            }
             Modal::Find(f) => match k.code {
                 Code::Down => f.sel = (f.sel + 1).min(f.shown.len().saturating_sub(1)),
                 Code::Up => f.sel = f.sel.saturating_sub(1),
@@ -2443,7 +2395,9 @@ impl App {
             || matches!(&self.modal, Some(Modal::Find(f)) if f.walking)
             || matches!(&self.modal, Some(Modal::Grep(g)) if g.busy)
             || matches!(&self.modal, Some(Modal::Tool(t)) if t.busy)
+            || matches!(&self.modal, Some(Modal::Convert(c)) if c.busy)
             || matches!(&self.modal, Some(Modal::Diff(d)) if d.busy)
+            || matches!(&self.modal, Some(Modal::Versions(v)) if v.busy)
     }
 
     pub fn shutdown(&mut self) {

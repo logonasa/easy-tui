@@ -48,6 +48,13 @@ impl Palette {
         }
     }
 
+    /// Свой цвет для каждого имени: окна разных компьютеров видно с первого взгляда.
+    pub fn by_name(&self, s: &str) -> Color {
+        let v = [self.aqua, self.yellow, self.purple, self.green, self.orange, self.blue];
+        let h = s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+        v[(h >> 32) as usize % v.len()]
+    }
+
     pub fn tint(&self, t: Tint) -> Color {
         match t {
             Tint::Fg => self.fg,

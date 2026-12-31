@@ -354,7 +354,7 @@ fn load(at: &Path, file: PathBuf, bin: Option<PathBuf>, password: Option<String>
     if let Some(i) = check {
         // список открыт и без пароля, поэтому пароль проверяем на самом маленьком файле
         let (progress, undo) = (Progress::default(), Mutex::default());
-        m.extract(&[i], &m.temp.sub()?, &Ctx { cancel, progress: &progress, verify_content: false, undo: &undo, plan: None })?;
+        m.extract(&[i], &m.temp.sub()?, &Ctx { cancel, progress: &progress, verify_content: false, undo: &undo, plan: None, trail: None })?;
     }
     let mut all = MOUNTS.write().unwrap();
     all.retain(|x| x.at != at);
@@ -564,7 +564,7 @@ pub fn fetch(p: &Path, cancel: &CancellationToken) -> Result<PathBuf> {
     }
     let dir = m.temp.sub()?;
     let (progress, undo) = (Progress::default(), Mutex::default());
-    let ctx = Ctx { cancel, progress: &progress, verify_content: false, undo: &undo, plan: None };
+    let ctx = Ctx { cancel, progress: &progress, verify_content: false, undo: &undo, plan: None, trail: None };
     let r = m.extract(std::slice::from_ref(&inner), &dir, &ctx).and_then(|_| {
         let f = joined(&dir, &inner);
         // ссылка из архива могла бы увести к любому файлу
@@ -628,7 +628,7 @@ pub fn copy_out(items: &[PathBuf], dest: &Path, policy: Conflict, ctx: &Ctx) -> 
             }
             // возвращать во временную папку нечего, поэтому журнал отмены здесь свой
             let (progress, undo) = (Progress { flow: ctx.progress.flow.clone(), ..Default::default() }, Mutex::default());
-            fsops::paste(&v, dest, true, policy, &Ctx { cancel: ctx.cancel, progress: &progress, verify_content: false, undo: &undo, plan: ctx.plan })
+            fsops::paste(&v, dest, true, policy, &Ctx { cancel: ctx.cancel, progress: &progress, verify_content: false, undo: &undo, plan: ctx.plan, trail: None })
         });
         let _ = fs::remove_dir_all(&stage);
         out.extend(r?);
@@ -680,7 +680,7 @@ mod tests {
             Some(p)
         }
         fn ctx(&self) -> Ctx<'_> {
-            Ctx { cancel: &self.ctx.0, progress: &self.ctx.1, verify_content: false, undo: &self.ctx.2, plan: None }
+            Ctx { cancel: &self.ctx.0, progress: &self.ctx.1, verify_content: false, undo: &self.ctx.2, plan: None, trail: None }
         }
         fn names(&self, d: &Path) -> Vec<String> {
             let mut v: Vec<_> = read_dir(d, &self.ctx.0).unwrap().unwrap().into_iter().map(|e| e.name).collect();

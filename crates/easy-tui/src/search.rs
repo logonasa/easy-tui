@@ -1,12 +1,15 @@
-//! Поиск текста внутри файлов. Построен на библиотеках ripgrep, внешние программы не нужны.
+//! Поиск текста внутри файлов. Построен на библиотеках ripgrep; для PDF нужен pdftotext.
 use easy_tui_core::{tr, trf};
 use crate::preview::clean;
-use easy_tui_core::CancellationToken;
+use crate::docs::{self, Spot};
+use easy_tui_core::{proc, storage, CancellationToken};
 use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{sinks::Bytes, BinaryDetection, SearcherBuilder};
 use ignore::{WalkBuilder, WalkState};
+use std::io::{BufRead, BufReader};
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// Больше строк не собираем: список такой длины уже не просмотреть.
@@ -17,15 +20,23 @@ const BEFORE: usize = 40;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hit {
-    /// Относительно каталога поиска.
-    pub path: String,
-    pub line: usize,
+    pub place: Spot,
     pub text: String,
     /// Где в `text` найденное, в знаках.
     pub mark: (usize, usize),
+    /// Соседние абзацы документа.
+    pub around: Option<Box<[String; 2]>>,
 }
 
-fn hit(path: &str, line: usize, bytes: &[u8], m: &RegexMatcher) -> Hit {
+/// Найденное в одном файле.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    /// Относительно каталога поиска.
+    pub path: String,
+    pub hits: Vec<Hit>,
+}
+
+fn hit(place: Spot, bytes: &[u8], m: &RegexMatcher) -> Hit {
     let (s, e) = m.find(bytes).ok().flatten().map_or((0, 0), |m| (m.start(), m.end()));
     let part = |b: &[u8]| clean(&String::from_utf8_lossy(b));
     let before = part(&bytes[..s]);
@@ -40,17 +51,56 @@ fn hit(path: &str, line: usize, bytes: &[u8], m: &RegexMatcher) -> Hit {
     let after: String = part(&bytes[e..]).trim_end().chars().take(AFTER).collect();
     let a = before.chars().count();
     let mark = (a, a + found.chars().count());
-    Hit { path: path.into(), line, text: before + &found + &after, mark }
+    Hit { place, text: before + &found + &after, mark, around: None }
 }
 
-/// Ищет, пока не закончит или не отменят; строки каждого файла отдаёт в `found` сразу.
+/// Что пришлось пропустить среди документов.
+#[derive(Default)]
+struct Skipped {
+    no_tool: AtomicUsize,
+    empty: AtomicUsize,
+    closed: AtomicUsize,
+}
+
+impl Skipped {
+    fn text(&self) -> Option<String> {
+        let mut v = vec![];
+        if self.no_tool.load(Relaxed) > 0 {
+            v.push(tr!("PDF пропущены: нет программы pdftotext (poppler)", "PDFs were skipped: pdftotext (poppler) is missing").to_string());
+        }
+        match self.empty.load(Relaxed) {
+            0 => {}
+            n => v.push(trf!("без текста (сканы): {n}", "without text (scans): {n}")),
+        }
+        match self.closed.load(Relaxed) {
+            0 => {}
+            n => v.push(trf!("документов не прочитано: {n}", "unreadable documents: {n}")),
+        }
+        (!v.is_empty()).then(|| v.join(" · "))
+    }
+}
+
+/// Общее для обоих проходов.
+struct Search<'a> {
+    base: &'a Path,
+    m: RegexMatcher,
+    cancel: &'a CancellationToken,
+    files: &'a AtomicUsize,
+    n: AtomicUsize,
+    cache: &'a docs::Cache,
+    skipped: Skipped,
+    found: &'a (dyn Fn(Found) + Sync),
+}
+
+/// Ищет, пока не закончит или не отменят; найденное в каждом файле отдаёт в `found` сразу.
 /// Возвращает замечание для пользователя.
 pub fn run(
     base: &Path,
     q: &str,
     cancel: &CancellationToken,
     files: &AtomicUsize,
-    found: &(dyn Fn(Vec<Hit>) + Sync),
+    cache: &docs::Cache,
+    found: &(dyn Fn(Found) + Sync),
 ) -> Option<String> {
     let mut b = RegexMatcherBuilder::new();
     b.case_smart(true).line_terminator(Some(b'\n'));
@@ -63,80 +113,184 @@ pub fn run(
         Ok(m) => m,
         Err(e) => return Some(clean(&e.to_string())),
     };
-    let n = AtomicUsize::new(0);
-    pass(base, &m, true, cancel, files, &n, found);
-    if n.load(Relaxed) == 0 && !cancel.is_cancelled() {
+    let mut s = Search { base, m, cancel, files, n: AtomicUsize::new(0), cache, skipped: Skipped::default(), found };
+    s.pass(true);
+    if s.n.load(Relaxed) == 0 && !cancel.is_cancelled() {
         // в обычных файлах пусто: смотрим и в тех, что исключены из git
-        pass(base, &m, false, cancel, files, &n, found);
-        if n.load(Relaxed) > 0 {
+        s.skipped = Skipped::default();
+        s.pass(false);
+        if s.n.load(Relaxed) > 0 {
             note = Some(tr!("найдено только в файлах из .gitignore", "found only in files listed in .gitignore").into());
         }
     }
-    match n.load(Relaxed) {
+    let note = match s.n.load(Relaxed) {
         0 => Some(tr!("ничего не найдено", "nothing found").into()),
         MAX_HITS.. => Some(trf!("показаны первые {MAX_HITS} строк, уточните запрос", "showing the first {MAX_HITS} lines, refine your query")),
         _ => note,
+    };
+    let all: Vec<String> = note.into_iter().chain(s.skipped.text()).collect();
+    (!all.is_empty()).then(|| all.join(" · "))
+}
+
+impl Search<'_> {
+    fn stop(&self) -> bool {
+        self.cancel.is_cancelled() || self.n.load(Relaxed) >= MAX_HITS
+    }
+
+    fn pass(&self, git: bool) {
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 4);
+        // документы читаются долго, поэтому после обычных файлов
+        let later = Mutex::new(Vec::new());
+        WalkBuilder::new(self.base)
+            .hidden(false)
+            .ignore(git)
+            .git_ignore(git)
+            .git_global(git)
+            .git_exclude(git)
+            .parents(git)
+            .filter_entry(|e| e.depth() == 0 || e.file_name() != ".git")
+            .threads(threads)
+            .build_parallel()
+            .run(|| {
+                let mut s = SearcherBuilder::new().line_number(true).binary_detection(BinaryDetection::quit(0)).build();
+                let later = &later;
+                Box::new(move |e| {
+                    if self.stop() {
+                        return WalkState::Quit;
+                    }
+                    // недоступные каталоги и файлы пропускаем
+                    let Ok(e) = e else { return WalkState::Continue };
+                    if !e.file_type().is_some_and(|t| t.is_file()) {
+                        return WalkState::Continue;
+                    }
+                    let ext = e.path().extension().unwrap_or_default().to_string_lossy().to_lowercase();
+                    if docs::is_document(&ext) {
+                        later.lock().unwrap().push((e.into_path(), ext));
+                        return WalkState::Continue;
+                    }
+                    self.files.fetch_add(1, Relaxed);
+                    let mut v = Vec::new();
+                    let sink = Bytes(|line, bytes| {
+                        v.push(hit(Spot::Line(line as usize), bytes, &self.m));
+                        self.n.fetch_add(1, Relaxed);
+                        Ok(!self.stop())
+                    });
+                    let _ = s.search_path(&self.m, e.path(), sink);
+                    self.give(e.path(), v);
+                    WalkState::Continue
+                })
+            });
+        let mut later = later.into_inner().unwrap();
+        later.sort();
+        let (next, pdf) = (AtomicUsize::new(0), proc::which("pdftotext"));
+        std::thread::scope(|s| {
+            for _ in 0..threads.min(later.len()) {
+                s.spawn(|| {
+                    while let Some((p, ext)) = later.get(next.fetch_add(1, Relaxed)).filter(|_| !self.stop()) {
+                        self.document(p, ext, pdf.as_deref());
+                    }
+                });
+            }
+        });
+    }
+
+    fn give(&self, path: &Path, hits: Vec<Hit>) {
+        if !hits.is_empty() {
+            let path = path.strip_prefix(self.base).unwrap_or(path).to_string_lossy().into_owned();
+            (self.found)(Found { path, hits });
+        }
+    }
+
+    fn document(&self, p: &Path, ext: &str, pdf: Option<&Path>) {
+        let sk = &self.skipped;
+        let size = p.metadata().map_or(0, |m| m.len());
+        let limit = if storage::is_remote(p) { 50 << 20 } else { 500 << 20 };
+        self.files.fetch_add(1, Relaxed);
+        if ext == "pdf" && pdf.is_none() {
+            sk.no_tool.fetch_add(1, Relaxed);
+            return;
+        }
+        // битый документ не должен прервать поиск в остальных
+        let read = || self.cache.get(p, ext, pdf, self.cancel);
+        let text = if size > limit { None } else { std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).ok().flatten() };
+        let Some(v) = text else {
+            sk.closed.fetch_add(1, Relaxed);
+            return;
+        };
+        if v.is_empty() {
+            sk.empty.fetch_add(1, Relaxed);
+        }
+        let mut out = vec![];
+        for (i, b) in v.iter().enumerate() {
+            if self.stop() {
+                break;
+            }
+            if !self.m.is_match(b.text.as_bytes()).unwrap_or(false) {
+                continue;
+            }
+            // соседние абзацы той же страницы: по ним видно, то ли это место
+            let page = |b: &docs::Block| if let Spot::Page(n) = b.place { n } else { 0 };
+            let near = |i: Option<usize>| i.and_then(|i| v.get(i)).filter(|x| page(x) == page(b)).map_or(String::new(), |x| clean(&x.text));
+            let before = near(i.checked_sub(1));
+            let from = before.chars().count().saturating_sub(AFTER);
+            let around = [before.chars().skip(from).collect(), near(Some(i + 1)).chars().take(AFTER).collect()];
+            out.push(Hit { around: Some(Box::new(around)), ..hit(b.place, b.text.as_bytes(), &self.m) });
+            self.n.fetch_add(1, Relaxed);
+        }
+        self.give(p, out);
     }
 }
 
-fn pass(
-    base: &Path,
-    m: &RegexMatcher,
-    git: bool,
-    cancel: &CancellationToken,
-    files: &AtomicUsize,
-    n: &AtomicUsize,
-    found: &(dyn Fn(Vec<Hit>) + Sync),
-) {
-    let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 4);
-    WalkBuilder::new(base)
-        .hidden(false)
-        .ignore(git)
-        .git_ignore(git)
-        .git_global(git)
-        .git_exclude(git)
-        .parents(git)
-        .filter_entry(|e| e.depth() == 0 || e.file_name() != ".git")
-        .threads(threads)
-        .build_parallel()
-        .run(|| {
-            let mut s = SearcherBuilder::new().line_number(true).binary_detection(BinaryDetection::quit(0)).build();
-            Box::new(move |e| {
-                if cancel.is_cancelled() || n.load(Relaxed) >= MAX_HITS {
-                    return WalkState::Quit;
-                }
-                // недоступные каталоги и файлы пропускаем
-                let Ok(e) = e else { return WalkState::Continue };
-                if !e.file_type().is_some_and(|t| t.is_file()) {
-                    return WalkState::Continue;
-                }
-                files.fetch_add(1, Relaxed);
-                let path = e.path().strip_prefix(base).unwrap_or(e.path()).to_string_lossy().into_owned();
-                let mut v = Vec::new();
-                let sink = Bytes(|line, bytes| {
-                    v.push(hit(&path, line as usize, bytes, m));
-                    let k = n.fetch_add(1, Relaxed) + 1;
-                    Ok(k < MAX_HITS && !cancel.is_cancelled())
-                });
-                let _ = s.search_path(m, e.path(), sink);
-                if !v.is_empty() {
-                    found(v);
-                }
-                WalkState::Continue
-            })
-        });
+/// Сколько строк показывать до найденной и после неё.
+const ABOVE: usize = 6;
+const BELOW: usize = 60;
+
+/// Строки текстового файла вокруг найденной, с номерами.
+pub fn lines_near(path: &Path, line: usize, cancel: &CancellationToken) -> Vec<(usize, String)> {
+    let Ok(f) = std::fs::File::open(path) else { return vec![] };
+    let mut r = BufReader::with_capacity(64 << 10, f);
+    let first = line.saturating_sub(ABOVE).max(1);
+    let (mut n, mut cur, mut out) = (1, Vec::new(), Vec::new());
+    while n < first + ABOVE + BELOW && !cancel.is_cancelled() {
+        let (used, end) = match r.fill_buf() {
+            Ok([]) | Err(_) => break,
+            Ok(b) => match b.iter().position(|c| *c == b'\n') {
+                Some(i) => (i + 1, true),
+                None => (b.len(), false),
+            },
+        };
+        if n >= first && cur.len() < LONG {
+            // длинную строку целиком в память не берём
+            cur.extend(&r.buffer()[..used.min(LONG)]);
+        }
+        r.consume(used);
+        if end {
+            if n >= first {
+                out.push((n, clean(&String::from_utf8_lossy(&std::mem::take(&mut cur)))));
+            }
+            n += 1;
+        }
+    }
+    if !cur.is_empty() {
+        out.push((n, clean(&String::from_utf8_lossy(&cur))));
+    }
+    out
 }
+const LONG: usize = 2000;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
-    use std::sync::Mutex;
 
     fn all(base: &Path, q: &str) -> (Vec<(String, usize, String)>, Option<String>) {
         let v = Mutex::new(Vec::new());
-        let note = run(base, q, &CancellationToken::new(), &AtomicUsize::new(0), &|h| v.lock().unwrap().extend(h));
-        let mut v: Vec<_> = v.into_inner().unwrap().into_iter().map(|h: Hit| (h.path, h.line, h.text)).collect();
+        let note = run(base, q, &CancellationToken::new(), &AtomicUsize::new(0), &docs::Cache::default(), &|h| v.lock().unwrap().push(h));
+        let number = |p| match p {
+            Spot::Line(n) | Spot::Page(n) | Spot::Para(n) | Spot::Slide(_, n) => n,
+        };
+        let v = v.into_inner().unwrap().into_iter();
+        let mut v: Vec<_> = v.flat_map(|f: Found| f.hits.into_iter().map(move |h| (f.path.clone(), number(h.place), h.text))).collect();
         v.sort();
         (v, note)
     }
@@ -189,8 +343,8 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         fs::write(d.path().join("f"), format!("{}Иголка{}", "x".repeat(5000), "y".repeat(5000))).unwrap();
         let v = Mutex::new(Vec::new());
-        run(d.path(), "иголка", &CancellationToken::new(), &AtomicUsize::new(0), &|h| v.lock().unwrap().extend(h));
-        let h = v.into_inner().unwrap().remove(0);
+        run(d.path(), "иголка", &CancellationToken::new(), &AtomicUsize::new(0), &docs::Cache::default(), &|h| v.lock().unwrap().push(h));
+        let h = v.into_inner().unwrap().remove(0).hits.remove(0);
         assert!(h.text.chars().count() < 400);
         assert_eq!(h.text.chars().skip(h.mark.0).take(h.mark.1 - h.mark.0).collect::<String>(), "Иголка");
 
@@ -200,6 +354,44 @@ mod tests {
         assert!(note.unwrap().contains("first"));
         let c = CancellationToken::new();
         c.cancel();
-        run(d.path(), "да", &c, &AtomicUsize::new(0), &|_| panic!("отменено"));
+        run(d.path(), "да", &c, &AtomicUsize::new(0), &docs::Cache::default(), &|_| panic!("отменено"));
+    }
+
+    /// Документ Word, в котором каждая строка — абзац.
+    fn docx(p: &Path, text: &[&str]) {
+        use std::io::Write;
+        let mut z = zip::ZipWriter::new(fs::File::create(p).unwrap());
+        z.start_file("word/document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        let body: String = text.iter().map(|t| format!("<w:p><w:r><w:t>{t}</w:t></w:r></w:p>")).collect();
+        write!(z, "<w:document><w:body>{body}</w:body></w:document>").unwrap();
+        z.finish().unwrap();
+    }
+
+    #[test]
+    fn looks_inside_documents() {
+        let d = tempfile::tempdir().unwrap();
+        docx(&d.path().join("Письмо.DOCX"), &["Здравствуйте", "", "ждём\u{a0}оплату", "до пятницы"]);
+        fs::write(d.path().join("битый.docx"), "оплату").unwrap();
+        fs::write(d.path().join("t.txt"), "раз\nпро оплату\nтри").unwrap();
+        let (v, note) = all(d.path(), "ждём оплату|про оплату");
+        assert_eq!(v, [row("t.txt", 2, "про оплату"), row("Письмо.DOCX", 3, "ждём оплату")]);
+        assert_eq!(note.unwrap(), "unreadable documents: 1");
+        let v = Mutex::new(vec![]);
+        run(d.path(), "ждём", &CancellationToken::new(), &AtomicUsize::new(0), &docs::Cache::default(), &|h| v.lock().unwrap().push(h));
+        assert_eq!(*v.into_inner().unwrap()[0].hits[0].around.clone().unwrap(), ["Здравствуйте".to_string(), "до пятницы".into()]);
+    }
+
+    #[test]
+    fn neighbours_of_a_line() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("f");
+        fs::write(&f, (1..=200).map(|i| if i == 99 { "ш".repeat(90_000) + "\n" } else { format!("строка {i}\r\n") }).collect::<String>() + "конец").unwrap();
+        let c = CancellationToken::new();
+        let v = lines_near(&f, 100, &c);
+        assert_eq!((v[0].clone(), v[6].clone(), v.len()), ((94, "строка 94".into()), (100, "строка 100".into()), ABOVE + BELOW));
+        assert!(v[5].1.len() < 70_000 && v[5].1.starts_with('ш'));
+        assert_eq!(lines_near(&f, 201, &c).last().unwrap(), &(201, "конец".to_string()));
+        assert_eq!(lines_near(&f, 1, &c)[0].1, "строка 1");
+        assert!(lines_near(&d.path().join("нет"), 1, &c).is_empty());
     }
 }

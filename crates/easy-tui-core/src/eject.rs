@@ -1,4 +1,5 @@
 //! Безопасное извлечение дисков, подключённых снаружи. Отключается всё устройство, со всеми разделами.
+use crate::holders::{self, Holder};
 use crate::{tr, trf};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -25,8 +26,16 @@ pub fn find(mount: &Path) -> Res<Drive> {
     sys::find(mount)
 }
 
+/// Почему не извлеклось.
+#[derive(Debug)]
+pub struct Refusal {
+    pub text: String,
+    /// Диск занят этими программами; список бывает неполным или пустым.
+    pub busy: Option<Vec<Holder>>,
+}
+
 /// Отключает устройство. Свои файлы на нём программа уже должна была закрыть.
-pub fn eject(d: &Drive) -> Res<()> {
+pub fn eject(d: &Drive) -> Result<(), Refusal> {
     let mut tries = 0;
     loop {
         match sys::eject(d) {
@@ -35,7 +44,13 @@ pub fn eject(d: &Drive) -> Res<()> {
                 tries += 1;
                 std::thread::sleep(Duration::from_millis(500));
             }
-            r => return r.map_err(|e| e.text()),
+            r => {
+                return r.map_err(|e| {
+                    let busy = e.busy.then(|| holders::on_drive(&d.mounts));
+                    let names = busy.as_deref().map(holders::names).filter(|n| !n.is_empty()).unwrap_or(e.why.clone());
+                    Refusal { text: Failed { busy: e.busy, why: names }.text(), busy }
+                })
+            }
         }
     }
 }
@@ -107,27 +122,10 @@ mod sys {
         Ok(Drive { id: format!("/dev/{}", dir.file_name().unwrap_or_default().to_string_lossy()), model, mounts })
     }
 
-    /// Программы, у которых на диске открыт файл или текущая папка. Чужие процессы видны не все.
-    fn holders(mounts: &[PathBuf]) -> String {
-        let on = |l: PathBuf| std::fs::read_link(l).is_ok_and(|t| mounts.iter().any(|m| t.starts_with(m)));
-        let mut v: Vec<String> = Vec::new();
-        for p in std::fs::read_dir("/proc").into_iter().flatten().flatten().map(|e| e.path()) {
-            let files = p.join("fd").read_dir().into_iter().flatten().flatten().map(|f| f.path());
-            if on(p.join("cwd")) || files.into_iter().any(on) {
-                let n = std::fs::read_to_string(p.join("comm")).unwrap_or_default().trim().to_string();
-                if !n.is_empty() && !v.contains(&n) {
-                    v.push(n);
-                }
-            }
-        }
-        v.truncate(3);
-        v.join(", ")
-    }
-
     pub fn eject(d: &Drive) -> Result<(), Failed> {
         let fail = |why: String| {
             let busy = why.contains("busy");
-            Failed { busy, why: if busy { holders(&d.mounts) } else { why } }
+            Failed { busy, why: if busy { String::new() } else { why } }
         };
         let udisks = proc::which("udisksctl").is_some();
         for m in &d.mounts {

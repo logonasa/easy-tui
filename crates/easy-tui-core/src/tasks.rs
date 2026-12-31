@@ -3,6 +3,8 @@ use crate::archive::{self, Compress, Extract};
 use crate::fsops::{self, Conflict, Ctx, Progress};
 use crate::clash::Plan;
 use crate::flow::{Flow, Throttle};
+use crate::drivetest::{self, Test};
+use crate::resume::{Halt, Trail};
 use crate::undo::{self, Step};
 use crate::{arcfs, tr, trashcan, CancellationToken};
 use anyhow::{Context, Result};
@@ -24,8 +26,15 @@ pub enum Job {
     Restore(Vec<PathBuf>, Option<PathBuf>),
     /// Удалить из корзины навсегда.
     Purge(Vec<PathBuf>),
+    /// Продолжить прерванное копирование.
+    Resume(Arc<Trail>),
+    /// Проверить накопитель: папка на нём и нужна ли полная проверка.
+    Test(PathBuf, bool),
     /// Пары «откуда, куда», копируются с заменой.
     Sync(Vec<(PathBuf, PathBuf)>),
+    /// Разложить: пары «файл, папка».
+    Tidy(Vec<(PathBuf, PathBuf)>),
+    Convert(Vec<PathBuf>, crate::convert::Options),
     #[cfg(unix)]
     Perms(crate::perms::Change),
 }
@@ -36,10 +45,12 @@ pub enum Kind {
     Move,
     Trash,
     Delete,
+    Convert,
     Compress,
     Extract,
     Undo,
     Restore,
+    Test,
     #[cfg(unix)]
     Perms,
 }
@@ -51,6 +62,8 @@ pub enum Status {
     Done,
     Failed(String),
     Cancelled,
+    /// Прервано не человеком, можно продолжить; причина бывает пустой.
+    Interrupted(String),
 }
 
 pub struct Task {
@@ -61,6 +74,11 @@ pub struct Task {
     pub cancel: CancellationToken,
     /// Архив распаковки — чтобы повторить попытку с паролем.
     pub archive: Option<(PathBuf, PathBuf, archive::ExtractTo, bool)>,
+    /// Что копировалось или удалялось: по этим путям ищем, кто держит файл.
+    pub items: Vec<PathBuf>,
+    /// Ход проверки накопителя.
+    pub test: Mutex<Test>,
+    trail: Mutex<Option<Trail>>,
     state: Mutex<State>,
     undo: Mutex<Vec<Step>>,
 }
@@ -85,6 +103,13 @@ impl Task {
     }
     pub fn active(&self) -> bool {
         matches!(self.status(), Status::Queued | Status::Running)
+    }
+    pub fn interrupted(&self) -> bool {
+        matches!(self.status(), Status::Interrupted(_))
+    }
+    /// Скопировано байт; то, что засчитано без копирования, на скорость не влияет.
+    pub fn moved(&self) -> u64 {
+        self.progress.done.load(Relaxed).saturating_sub(self.progress.free.load(Relaxed))
     }
     pub fn ratio(&self) -> f64 {
         if self.status() == Status::Done {
@@ -122,7 +147,10 @@ impl Task {
             return None;
         }
         let secs = self.elapsed().as_secs_f64();
-        let mean = || (secs > 0.2).then(|| (self.progress.done.load(Relaxed) as f64 / secs) as u64);
+        let mean = || (secs > 0.2).then(|| (self.moved() as f64 / secs) as u64);
+        if self.interrupted() {
+            return None;
+        }
         if self.active() { self.flow().speed().or_else(mean) } else { mean() }
     }
     pub fn eta(&self) -> Option<Duration> {
@@ -142,6 +170,8 @@ pub struct Options {
     pub workers: usize,
     pub verify_content: bool,
     pub seven_zip: Option<PathBuf>,
+    /// Где вести журналы копирования; `None` — прерванное не продолжить.
+    pub copies: Option<PathBuf>,
 }
 
 pub struct Manager {
@@ -206,6 +236,7 @@ impl Pool {
                     s.results = v;
                     Status::Done
                 }
+                Err(e) if e.is::<Halt>() => Status::Interrupted(e.to_string()),
                 Err(_) if task.cancel.is_cancelled() => Status::Cancelled,
                 Err(e) => Status::Failed(format!("{e:#}")),
             };
@@ -258,8 +289,48 @@ impl Manager {
     }
 
     pub fn submit(&mut self, job: Job) -> Arc<Task> {
+        let task = self.make(&job);
+        self.tasks.push(task.clone());
+        self.enqueue(job, task)
+    }
+
+    fn enqueue(&self, job: Job, task: Arc<Task>) -> Arc<Task> {
+        self.pool.inner.lock().unwrap().queue.push_back((job, task.clone()));
+        self.pool.pump();
+        task
+    }
+
+    /// Прерванное копирование из прошлого запуска.
+    pub fn adopt(&mut self, t: Trail) {
+        let task = self.make(&Job::Paste { items: t.head.items.clone(), dest: t.head.dest.clone(), cut: t.head.cut, policy: t.policy(), plan: None });
+        task.progress.bytes.store(true, Relaxed);
+        task.progress.done.store(t.was.0, Relaxed);
+        task.progress.total.store(t.was.1, Relaxed);
+        task.state.lock().unwrap().status = Status::Interrupted(String::new());
+        *task.trail.lock().unwrap() = Some(t);
+        self.tasks.push(task);
+    }
+
+    /// Продолжает прерванное; в списке операция остаётся на своём месте.
+    pub fn resume(&mut self, id: u64) -> Option<Arc<Task>> {
+        let i = self.tasks.iter().position(|t| t.id == id && t.interrupted())?;
+        let t = Arc::new(self.tasks[i].trail.lock().unwrap().take()?);
+        let task = self.make(&Job::Resume(t.clone()));
+        self.tasks[i] = task.clone();
+        Some(self.enqueue(Job::Resume(t), task))
+    }
+
+    /// Убирает прерванное из списка. Недописанный файл удалит `Trail::discard`, не из потока интерфейса.
+    pub fn forget(&mut self, id: u64) -> Option<Trail> {
+        let i = self.tasks.iter().position(|t| t.id == id && t.interrupted())?;
+        let t = self.tasks.remove(i);
+        let trail = t.trail.lock().unwrap().take();
+        trail
+    }
+
+    fn make(&mut self, job: &Job) -> Arc<Task> {
         let mut archive = None;
-        let (kind, title) = match &job {
+        let (kind, title) = match job {
             Job::Paste { items, cut, .. } => (if *cut { Kind::Move } else { Kind::Copy }, title(items)),
             Job::Trash(v) => (Kind::Trash, title(v)),
             Job::Delete(v) => (Kind::Delete, title(v)),
@@ -271,8 +342,12 @@ impl Manager {
             Job::Undo(v) => (Kind::Undo, undo::title(v).into()),
             Job::Restore(v, _) => (Kind::Restore, trash_title(v)),
             Job::Purge(v) => (Kind::Delete, trash_title(v)),
+            Job::Resume(t) => (if t.head.cut { Kind::Move } else { Kind::Copy }, title(&t.head.items)),
+            Job::Test(d, _) => (Kind::Test, title(std::slice::from_ref(d))),
             #[cfg(unix)]
             Job::Perms(c) => (Kind::Perms, title(&c.items)),
+            Job::Convert(v, _) => (Kind::Convert, title(v)),
+            Job::Tidy(v) => (Kind::Move, title(&v.iter().map(|p| p.0.clone()).collect::<Vec<_>>())),
             Job::Sync(v) => (Kind::Copy, title(&v.iter().map(|p| p.0.clone()).collect::<Vec<_>>())),
         };
         let task = Arc::new(Task {
@@ -282,13 +357,17 @@ impl Manager {
             progress: Progress { flow: Arc::new(Flow::new(self.limit.clone())), ..Default::default() },
             cancel: CancellationToken::new(),
             archive,
+            items: match job {
+                Job::Paste { items: v, .. } | Job::Trash(v) | Job::Delete(v) => v.clone(),
+                Job::Resume(t) => t.head.items.clone(),
+                _ => vec![],
+            },
+            test: Default::default(),
+            trail: Mutex::new(None),
             state: Mutex::new(State { status: Status::Queued, started: None, finished: None, results: vec![] }),
             undo: Default::default(),
         });
         self.next += 1;
-        self.tasks.push(task.clone());
-        self.pool.inner.lock().unwrap().queue.push_back((job, task.clone()));
-        self.pool.pump();
         task
     }
 
@@ -297,12 +376,13 @@ impl Manager {
     }
 
     pub fn clear_finished(&mut self) {
-        self.tasks.retain(|t| t.active());
+        self.tasks.retain(|t| t.active() || t.interrupted());
     }
 
-    /// Отменяет всё и ждёт, пока рабочие потоки уберут временные файлы.
+    /// Останавливает всё и ждёт, пока рабочие потоки уберут временные файлы. Копирование можно будет продолжить.
     pub fn shutdown(&self, timeout: Duration) {
         for t in &self.tasks {
+            t.progress.leaving.store(true, Relaxed);
             t.cancel.cancel();
         }
         self.pool.pump();
@@ -313,8 +393,55 @@ impl Manager {
     }
 }
 
+/// Копирование с журналом. `Err` — этой операции журнал не нужен, выполнять как обычно.
+#[allow(clippy::result_large_err)] // операция возвращается вызвавшему как есть
+fn copy(job: Job, task: &Task, o: &Options, ctx: &Ctx) -> std::result::Result<Result<Vec<PathBuf>>, Job> {
+    let leaving = || task.progress.leaving.load(Relaxed);
+    let trail = match job {
+        Job::Resume(t) => t,
+        Job::Paste { ref items, ref dest, cut, policy, ref plan } => {
+            let long = !(cut && items.iter().all(|p| fsops::same_device(p, dest)));
+            // принятое из другого окна лежит во временной папке и пропадёт вместе с программой
+            let lasting = !items.iter().any(|p| arcfs::is_inside(p) || p.iter().any(|c| c.to_string_lossy().starts_with(".easy-tui-drop")));
+            let fits = long && lasting && (!task.cancel.is_cancelled() || leaving()) && crate::storage::refuses_files(dest).is_none();
+            match o.copies.as_deref().filter(|_| fits).and_then(|d| Trail::create(d, items, dest, cut, policy, plan.as_ref())) {
+                Some(t) => Arc::new(t),
+                None => return Err(job),
+            }
+        }
+        job => return Err(job),
+    };
+    let r = match trail.ready() {
+        Err(e) if trail.resumed => {
+            task.progress.bytes.store(true, Relaxed);
+            task.progress.done.store(trail.was.0, Relaxed);
+            task.progress.total.store(trail.was.1, Relaxed);
+            Err(Halt(e).into())
+        }
+        _ => {
+            let ctx = Ctx { plan: trail.plan.as_ref(), trail: Some(&trail), ..*ctx };
+            let h = &trail.head;
+            ctx.check().and_then(|_| fsops::paste(&h.items, &h.dest, h.cut, trail.policy(), &ctx))
+        }
+    };
+    let halted = r.as_ref().is_err_and(|e| e.is::<Halt>());
+    let stays = halted || r.is_err() && task.cancel.is_cancelled() && leaving();
+    if let Some(t) = Arc::into_inner(trail) {
+        if !stays {
+            t.discard();
+        } else if halted {
+            *task.trail.lock().unwrap() = t.reopen();
+        }
+    }
+    Ok(r)
+}
+
 fn run(job: Job, task: &Task, o: &Options) -> Result<Vec<PathBuf>> {
-    let ctx = Ctx { cancel: &task.cancel, progress: &task.progress, verify_content: o.verify_content, undo: &task.undo, plan: None };
+    let ctx = Ctx { cancel: &task.cancel, progress: &task.progress, verify_content: o.verify_content, undo: &task.undo, plan: None, trail: None };
+    let job = match copy(job, task, o, &ctx) {
+        Ok(r) => return r,
+        Err(job) => job,
+    };
     ctx.check()?;
     let seven = || -> Result<&Path> {
         o.seven_zip.as_deref().context(tr!("7-Zip не найден: установите 7zz, 7z или 7za (см. easy-tui --check)", "7-Zip not found: install 7zz, 7z or 7za (see easy-tui --check)"))
@@ -338,7 +465,11 @@ fn run(job: Job, task: &Task, o: &Options) -> Result<Vec<PathBuf>> {
         Job::Compress(c) => archive::compress(seven()?, &c, &ctx).map(|p| vec![p]),
         Job::Extract(x) => archive::extract(seven()?, &x, &ctx).map(|p| vec![p]),
         Job::Undo(v) => undo::run(v, &ctx),
+        Job::Test(d, all) => drivetest::run(&d, all, &ctx, &task.test).map(|_| vec![]),
+        Job::Resume(_) => Ok(vec![]), // сделано в `copy`
         Job::Sync(v) => fsops::copy_pairs(&v, &ctx),
+        Job::Tidy(v) => fsops::put_into(&v, &ctx),
+        Job::Convert(v, o) => crate::convert::run(&v, &o, &ctx),
         #[cfg(unix)]
         Job::Perms(c) => crate::perms::run(&c, &ctx),
     }

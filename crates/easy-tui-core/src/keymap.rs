@@ -236,6 +236,10 @@ actions! {
         Duplicates "duplicates" ["i d"] "Найти одинаковые файлы";
         Permissions "permissions" ["i p"] "Права и владелец";
         Diff "diff" ["i f"] "Сравнить два файла или файл с git";
+        Versions "file_versions" ["i h"] "Прошлые версии файла";
+        Snapshot "folder_snapshot" ["i n"] "Снимок папки: что изменилось";
+        Tidy "tidy_folder" ["i o"] "Навести порядок: разложить файлы по папкам";
+        Convert "convert" ["i v"] "Преобразовать видео, фото или звук";
     }
     "Переходы" {
         GoHome "go_home" ["g h"] "Домашний каталог";
@@ -250,6 +254,8 @@ actions! {
     "Служебные" {
         Pin "pin" ["m"] "Закрепить или открепить каталог";
         ToggleHidden "toggle_hidden" ["."] "Скрытые файлы";
+        WhoHolds "who_holds" ["i w"] "Кто держит файл или диск";
+        DriveTest "drive_test" ["i t"] "Проверить флешку: скорость и объём";
         Eject "eject" ["f2"] "Безопасно извлечь флешку или диск";
         Refresh "refresh" ["f5"] "Перечитать каталог";
         EditKeys "edit_keys" ["g k"] "Настроить клавиши и свои команды";
@@ -307,6 +313,10 @@ fn aliases(a: Action) -> &'static str {
         SyncPanels => "синхронизация синхронизировать резервная копия бэкап rsync backup sync",
         Duplicates => "дубликаты дубли копии повторы copies",
         Permissions => "доступ разрешения группа chmod chown rights group access",
+        Versions => "история откатить вернуть старая копия сохранения history restore revert backup",
+        Snapshot => "появилось пропало новое следить запомнить compare changed added removed track",
+        Tidy => "сортировать загрузки разобрать уборка организовать sort downloads organize clean rules",
+        Convert => "сжать конвертер уменьшить mp4 mp3 jpg heic аудио ffmpeg compress shrink resize video photo audio",
         Diff => "разница отличия различия изменения сверить compare changes",
         GoHome => "домой",
         GoDownloads => "скачанное",
@@ -317,6 +327,8 @@ fn aliases(a: Action) -> &'static str {
         FollowLink => "ссылка link",
         Pin => "закладка избранное bookmark favorite",
         ToggleHidden => "точка невидимые dotfiles invisible",
+        WhoHolds => "занят открыт процесс программа не удаляется lsof locked busy used by",
+        DriveTest => "тест накопитель диск подделка скорость h2testw f3 benchmark fake usb",
         Eject => "вынуть отключить размонтировать usb накопитель носитель unmount remove safely",
         Refresh => "обновить reload update",
         EditKeys => "бинды сочетания горячие настройки bind hotkeys shortcuts settings custom",

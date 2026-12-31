@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn manager() -> Manager {
-    let o = Options { workers: 2, verify_content: true, seven_zip: archive::find_7z("") };
+    let o = Options { workers: 2, verify_content: true, seven_zip: archive::find_7z(""), copies: None };
     Manager::new(o, |_| {})
 }
 fn wait(t: &Arc<Task>) -> Status {
@@ -366,7 +366,7 @@ fn pause_frees_the_queue_and_resumes() {
     let data: Vec<u8> = (0..3_000_000u32).map(|i| (i * 7 / 3) as u8).collect();
     fs::write(d.1.join("big"), &data).unwrap();
     put(&d.1.join("small"), "x");
-    let mut m = Manager::new(Options { workers: 1, verify_content: false, seven_zip: None }, |_| {});
+    let mut m = Manager::new(Options { workers: 1, verify_content: false, seven_zip: None, copies: None }, |_| {});
     m.limit_all(4 << 20);
     let big = copy(&mut m, d.1.join("big"), &d.2);
     nap(150);
@@ -434,4 +434,144 @@ fn pauses_archiving() {
     let e = Extract { archive: out, dest: d.2.clone(), to: ExtractTo::Subdir, overwrite: false, password: None };
     assert_eq!(wait(&m.submit(Job::Extract(e))), Status::Done);
     assert!(fs::read(d.2.join("a/f")).unwrap() == data);
+}
+
+fn noise(n: usize, seed: u64) -> Vec<u8> {
+    let mut x = 88172645463325252u64 ^ seed;
+    (0..n).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect()
+}
+fn with_journal(dir: &Path) -> Manager {
+    Manager::new(Options { workers: 2, verify_content: false, seven_zip: None, copies: Some(dir.into()) }, |_| {})
+}
+/// Папка `trip`: мелкие файлы, вложенный каталог и большой файл.
+fn trip(d: &Path) -> PathBuf {
+    let t = d.join("trip");
+    fs::create_dir_all(t.join("sub")).unwrap();
+    for i in 0..20 {
+        fs::write(t.join(format!("{i:02}.txt")), noise(5000 + i, i as u64)).unwrap();
+        fs::write(t.join(format!("sub/{i:02}.txt")), noise(3000 + i, 100 + i as u64)).unwrap();
+    }
+    fs::write(t.join("big.mkv"), noise(40 << 20, 7)).unwrap();
+    t
+}
+fn same_tree(a: &Path, b: &Path) {
+    assert_eq!(ls(a), ls(b));
+    for n in ls(a) {
+        let (x, y) = (a.join(&n), b.join(&n));
+        if x.is_dir() { same_tree(&x, &y) } else { assert!(fs::read(&x).unwrap() == fs::read(&y).unwrap(), "{n}") }
+    }
+}
+fn all_files(d: &Path) -> Vec<PathBuf> {
+    fs::read_dir(d).unwrap().flatten().flat_map(|e| if e.path().is_dir() { all_files(&e.path()) } else { vec![e.path()] }).collect()
+}
+
+#[test]
+fn copy_continues_after_restart() {
+    for (cut, policy) in [(false, Overwrite), (false, Rename), (true, Rename), (true, Overwrite)] {
+        let (d, j) = (dirs(), tempfile::tempdir().unwrap());
+        // перенос идёт копированием, только если диски разные
+        let shm = Path::new("/dev/shm");
+        let other = tempfile::tempdir_in(if cut && shm.is_dir() { shm } else { d.0.path() }).unwrap();
+        let src = trip(other.path());
+        let keep = tempfile::tempdir().unwrap();
+        let keep = trip(keep.path());
+        fs::create_dir(d.2.join("trip")).unwrap();
+        put(&d.2.join("trip/05.txt"), "чужой");
+        let mut m = with_journal(j.path());
+        m.limit_all(30 << 20);
+        let plan = (policy == Overwrite).then(Default::default);
+        let t = m.submit(Job::Paste { items: vec![src.clone()], dest: d.2.clone(), cut, policy, plan });
+        while done(&t) < 12 << 20 {
+            assert!(t.active(), "{:?}", t.status());
+            nap(10);
+        }
+        // второе окно чужую операцию не видит
+        assert!(easy_tui_core::resume::Trail::scan(j.path()).is_empty());
+        m.shutdown(Duration::from_secs(10));
+        drop((m, t));
+
+        let mut left = easy_tui_core::resume::Trail::scan(j.path());
+        assert_eq!(left.len(), 1);
+        let mut m = with_journal(j.path());
+        m.adopt(left.remove(0));
+        let t = m.tasks[0].clone();
+        assert!(t.interrupted() && t.ratio() > 0.2 && t.ratio() < 0.9, "{}", t.ratio());
+        let t = m.resume(t.id).unwrap();
+        assert_eq!(wait(&t), Status::Done, "{cut} {policy:?}");
+        // большой файл дописан, а не скопирован заново
+        assert!(t.moved() < 34 << 20, "{}", t.moved() >> 20);
+        assert!(done(&t) <= t.progress.total.load(std::sync::atomic::Ordering::Relaxed));
+        let out = if policy == Rename { d.2.join("trip_1") } else { d.2.join("trip") };
+        assert_eq!(get(d.2.join("trip/05.txt")), "чужой");
+        if policy == Overwrite {
+            // решения о занятом имени не было: новый файл встал рядом
+            assert_eq!(fs::read(out.join("05_1.txt")).unwrap(), fs::read(keep.join("05.txt")).unwrap());
+            fs::rename(out.join("05_1.txt"), out.join("05.txt")).unwrap();
+        }
+        same_tree(&keep, &out);
+        assert_eq!(src.exists(), !cut);
+        assert!(all_files(j.path()).is_empty(), "журнал убран");
+    }
+}
+
+#[test]
+fn vanished_drive_interrupts_and_torn_file_is_fixed() {
+    let (d, j) = (dirs(), tempfile::tempdir().unwrap());
+    let src = trip(&d.1);
+    let mut m = with_journal(j.path());
+    m.limit_all(40 << 20);
+    let t = copy(&mut m, src.clone(), &d.2);
+    while done(&t) < 5 << 20 {
+        nap(5);
+    }
+    let away = d.0.path().join("away");
+    fs::rename(&d.2, &away).unwrap(); // «флешку выдернули»
+    assert!(matches!(wait(&t), Status::Interrupted(_)), "{:?}", t.status());
+    m.limit_all(0);
+    // без флешки продолжить нельзя, но операция не теряется
+    let t = m.resume(t.id).unwrap();
+    assert!(matches!(wait(&t), Status::Interrupted(e) if e.contains("dst") || !e.is_empty()));
+    m.clear_finished();
+    assert_eq!(m.tasks.len(), 1);
+    // последний мелкий файл не успел дойти до диска
+    let small = all_files(&away).into_iter().find(|p| p.extension().is_some_and(|e| e == "txt"));
+    if let Some(p) = &small {
+        let n = fs::metadata(p).unwrap();
+        fs::write(p, vec![0; n.len() as usize]).unwrap();
+        fs::File::options().write(true).open(p).unwrap().set_modified(n.modified().unwrap()).unwrap();
+    }
+    fs::rename(&away, &d.2).unwrap();
+    let t = m.resume(t.id).unwrap();
+    assert_eq!(wait(&t), Status::Done);
+    same_tree(&src, &t.results()[0]);
+    assert!(all_files(j.path()).is_empty());
+}
+
+#[test]
+fn cancelled_and_forgotten_copies_leave_nothing() {
+    let (d, j) = (dirs(), tempfile::tempdir().unwrap());
+    let src = trip(&d.1);
+    let run = |m: &mut Manager| {
+        m.limit_all(30 << 20);
+        let t = copy(m, src.join("big.mkv"), &d.2);
+        while done(&t) < 10 << 20 {
+            nap(5);
+        }
+        t
+    };
+    let mut m = with_journal(j.path());
+    let t = run(&mut m);
+    m.cancel(&t);
+    assert_eq!(wait(&t), Status::Cancelled);
+    assert!(ls(&d.2).is_empty() && all_files(j.path()).is_empty());
+    run(&mut m);
+    m.shutdown(Duration::from_secs(10));
+    assert_eq!(all_files(&d.2).iter().filter(|p| p.to_string_lossy().ends_with(".part")).count(), 1);
+    drop(m);
+    let mut m = with_journal(j.path());
+    easy_tui_core::resume::Trail::scan(j.path()).into_iter().for_each(|t| m.adopt(t));
+    let id = m.tasks[0].id;
+    m.forget(id).unwrap().discard();
+    assert!(m.tasks.is_empty() && all_files(j.path()).is_empty());
+    assert!(all_files(&d.2).iter().all(|p| !p.to_string_lossy().ends_with(".part")), "{:?}", ls(&d.2));
 }

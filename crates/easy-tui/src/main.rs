@@ -6,12 +6,16 @@ mod bundle;
 #[cfg(any(windows, test))]
 mod burst;
 mod commands;
+mod convert;
 #[cfg(unix)]
 mod dnd;
 mod diff;
+mod docs;
 mod drag;
+mod drives;
 mod edit;
 mod editor;
+mod grep;
 mod icons;
 mod live;
 mod markdown;
@@ -34,6 +38,7 @@ mod tools_ui;
 mod term_input;
 mod theme;
 mod ui;
+mod versions;
 #[cfg(windows)]
 mod wincon;
 
@@ -56,7 +61,7 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 type Term = ratatui::Terminal<CrosstermBackend<io::Stdout>>;
@@ -189,6 +194,8 @@ pub static TTY: Mutex<()> = Mutex::new(());
 static DND: AtomicBool = AtomicBool::new(false);
 static ENTERED: AtomicBool = AtomicBool::new(false);
 static MOUSE: AtomicBool = AtomicBool::new(false);
+/// Имя компьютера, если его нужно показывать.
+pub static HOST: OnceLock<String> = OnceLock::new();
 /// Терминал просят сообщать, активно ли окно. Не раньше, чем он ответит на вопросы о картинках.
 static WATCH_FOCUS: AtomicBool = AtomicBool::new(false);
 
@@ -197,7 +204,7 @@ fn enter() -> io::Result<()> {
     terminal::enable_raw_mode()?;
     let mut o = io::stdout();
     // прежний заголовок окна запоминает терминал (22;0t) и возвращает при выходе (23;0t)
-    execute!(o, style::Print("\x1b[22;0t"), terminal::SetTitle("easy-tui"), EnterAlternateScreen, EnableBracketedPaste)?;
+    execute!(o, style::Print("\x1b[22;0t"), terminal::SetTitle(HOST.get().map_or("easy-tui".into(), |h| format!("{h} · easy-tui"))), EnterAlternateScreen, EnableBracketedPaste)?;
     if MOUSE.load(Ordering::Relaxed) {
         execute!(o, EnableMouseCapture)?;
     }
@@ -404,6 +411,9 @@ fn run(args: Args) -> Result<()> {
     }));
 
     MOUSE.store(set.config.mouse, Ordering::Relaxed);
+    if let Some(h) = easy_tui_core::places::host().filter(|_| set.config.show_host) {
+        let _ = HOST.set(h);
+    }
     let guard = Guard;
     terminal::enable_raw_mode()?;
     #[cfg(unix)]
@@ -427,6 +437,7 @@ fn run(args: Args) -> Result<()> {
     let mut app = App::new(set, env, tx, rt.handle().clone(), start, last);
     app.keep_session = restore;
     rt.spawn_blocking(easy_tui_core::arcfs::sweep);
+    app.find_unfinished();
     #[cfg(windows)]
     if let Some(note) = START_NOTE.lock().unwrap().take() {
         app.say(note);

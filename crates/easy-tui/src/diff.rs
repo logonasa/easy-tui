@@ -136,7 +136,7 @@ fn read(p: &Path, cancel: &CancellationToken) -> Result<Vec<u8>, String> {
     std::fs::read(&real).map_err(|e| format!("{name}: {e}"))
 }
 
-fn outcome(names: [String; 2], a: Vec<u8>, b: Vec<u8>) -> Outcome {
+pub fn outcome(names: [String; 2], a: Vec<u8>, b: Vec<u8>) -> Outcome {
     if a == b {
         return Outcome { names, rows: vec![], note: Some(tr!("файлы одинаковые", "the files are identical").into()) };
     }
@@ -149,8 +149,59 @@ fn outcome(names: [String; 2], a: Vec<u8>, b: Vec<u8>) -> Outcome {
     Outcome { names, rows, note }
 }
 
+/// Сколько строк добавлено и убрано.
+pub fn delta(a: &[u8], b: &[u8]) -> (usize, usize) {
+    if looks_binary(a) || looks_binary(b) {
+        return (0, 0);
+    }
+    let rows = compare(&decode(a).0, &decode(b).0);
+    let n = |f: fn(&Row) -> bool| rows.iter().filter(|r| !r.same && f(r)).count();
+    (n(|r| r.right.is_some()), n(|r| r.left.is_some()))
+}
+
 impl Diff {
-    fn moved(&mut self, d: isize) {
+    /// Пустое сравнение для показа внутри другого окна.
+    pub fn pane() -> Diff {
+        Diff::pane_of(Outcome { names: Default::default(), rows: vec![], note: None })
+    }
+
+    pub fn pane_of(out: Outcome) -> Diff {
+        Diff { gen: 0, busy: false, error: None, out, all: false, split: Some(false), view: vec![], built: None, top: 0, left: 0, height: 1, cancel: CancellationToken::new() }
+    }
+
+    pub fn draw_pane(&mut self, f: &mut Frame, r: Rect, p: &Palette) {
+        self.build(false);
+        match &self.out.note {
+            Some(n) => put(f, r, 0, Line::styled(n.clone(), Style::new().fg(p.yellow))),
+            None => self.body(f, r, false, p),
+        }
+    }
+
+    fn body(&mut self, f: &mut Frame, r: Rect, split: bool, p: &Palette) {
+        self.height = r.height as usize;
+        self.moved(0);
+        let last = self.out.rows.iter().rev().flat_map(|r| [&r.left, &r.right]).flatten().map(|s| s.0).take(2).max().unwrap_or(1);
+        let paint = Paint { p, digits: last.to_string().len().max(3), left: self.left };
+        for (i, v) in self.view.iter().skip(self.top).take(self.height).enumerate() {
+            put(f, r, i, paint.line(&self.out.rows, *v, split, r.width as usize));
+        }
+    }
+
+    pub fn scroll_key(&mut self, k: Key) {
+        let page = self.height.saturating_sub(2).max(1) as isize;
+        match k.code {
+            Code::PageUp | Code::Char('K') => self.moved(-page),
+            Code::PageDown | Code::Char(' ' | 'J') => self.moved(page),
+            Code::Left => self.left = self.left.saturating_sub(8),
+            Code::Right => self.left += 8,
+            Code::Char('n') => self.hop(false),
+            Code::Char('N' | 'p') => self.hop(true),
+            Code::Char('a') => (self.all, self.top) = (!self.all, 0),
+            _ => {}
+        }
+    }
+
+    pub fn moved(&mut self, d: isize) {
         let max = self.view.len().saturating_sub(self.height);
         self.top = self.top.saturating_add_signed(d).min(max);
     }
@@ -410,13 +461,7 @@ pub fn draw(f: &mut Frame, a: &App, area: Rect, d: &mut Diff) {
     };
     f.render_widget(head, row(r, 1));
     let body = Rect { y: r.y + 2, height: r.height.saturating_sub(2), ..r };
-    d.height = body.height as usize;
-    d.moved(0);
-    let last = d.out.rows.iter().rev().flat_map(|r| [&r.left, &r.right]).flatten().map(|s| s.0).take(2).max().unwrap_or(1);
-    let paint = Paint { p, digits: last.to_string().len().max(3), left: d.left };
-    for (i, v) in d.view.iter().skip(d.top).take(d.height).enumerate() {
-        put(f, body, i, paint.line(&d.out.rows, *v, split, w));
-    }
+    d.body(f, body, split, p);
 }
 
 #[cfg(test)]

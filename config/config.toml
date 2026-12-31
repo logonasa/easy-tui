@@ -6,6 +6,7 @@ icons = "auto"               # auto | nerd | unicode | ascii
 pixel_badge = false          # pixel-art badge in the sidebar title
 graphics = "auto"            # auto | kitty | iterm2 | sixel | halfblocks | off
 mouse = true
+show_host = true             # computer name in the window title and at the bottom left
 drag_and_drop = true         # exchange files with other windows (kitty terminal)
 drop_action = "ask"          # dropped inside easy-tui: ask | move | copy; Ctrl always copies
 confirm_remote_drop = true   # ask before receiving files over SSH: it cannot be interrupted
@@ -28,6 +29,7 @@ git_status = true            # branch and changed files in git repositories
 
 workers = 2                  # file operations at the same time
 verify_content = false       # when moving between disks compare contents, not only sizes
+keep_versions = 50           # previous versions kept for each file edited in the preview (i h); 0 = none
 notify_after = 10            # notify about operations longer than this many seconds if the window is not active; 0 = never
 
 preview_text_kb = 256

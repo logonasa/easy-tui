@@ -10,6 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Step {
     Moved { from: PathBuf, to: PathBuf },
+    /// Созданная папка: при отмене исчезнет, если осталась пустой.
+    Made(PathBuf),
     /// Пары «имя сейчас, имя было». Вместе, чтобы вернуть и обмен именами.
     Renamed(Vec<(PathBuf, PathBuf)>),
     /// `at` — место в корзине, если система его сообщила; `since` — секунды Unix до удаления.
@@ -29,6 +31,7 @@ impl Step {
         match self {
             Step::Moved { from, to } => vec![trf!("переместить обратно: {} → {}", "move back: {} → {}", name(to), place(from))],
             Step::Renamed(v) => v.iter().map(|(now, was)| trf!("вернуть имя: {} → {}", "rename back: {} → {}", name(now), name(was))).collect(),
+            Step::Made(p) => vec![trf!("убрать пустую папку: {}", "remove the empty folder: {}", name(p))],
             Step::Trashed { was, .. } => vec![trf!("вернуть из корзины: {} → {}", "restore from trash: {} → {}", name(was), place(was))],
             #[cfg(unix)]
             Step::Perms(v) => v.iter().map(|o| trf!("вернуть права {:o}: {}", "restore mode {:o}: {}", o.mode, name(&o.path))).collect(),
@@ -96,6 +99,11 @@ fn step(s: &Step, ctx: &Ctx) -> Result<Vec<PathBuf>> {
                 }
             }
             Ok(v.iter().map(|x| x.1.clone()).collect())
+        }
+        Step::Made(p) => {
+            // непустую папку система удалить не даст
+            let _ = fs::remove_dir(p);
+            Ok(vec![])
         }
         Step::Trashed { was, at, since } => {
             free(was)?;

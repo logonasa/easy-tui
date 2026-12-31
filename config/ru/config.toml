@@ -6,6 +6,7 @@ icons = "auto"               # auto | nerd | unicode | ascii
 pixel_badge = false          # пиксельный значок в заголовке боковой панели
 graphics = "auto"            # auto | kitty | iterm2 | sixel | halfblocks | off
 mouse = true
+show_host = true             # имя компьютера в заголовке окна и внизу слева
 drag_and_drop = true         # обмен файлами с другими окнами (терминал kitty)
 drop_action = "ask"          # перетащили внутри easy-tui: ask | move | copy; с Ctrl всегда копия
 confirm_remote_drop = true   # спрашивать перед приёмом файлов по SSH: на ходу его не прервать
@@ -28,6 +29,7 @@ git_status = true            # ветка и изменённые файлы в 
 
 workers = 2                  # файловых операций одновременно
 verify_content = false       # при переносе между дисками сверять содержимое, а не только размер
+keep_versions = 50           # сколько прошлых версий хранить у файла, который правят в превью (i h); 0 — не хранить
 notify_after = 10            # уведомить об операции дольше стольких секунд, если окно не активно; 0 — никогда
 
 preview_text_kb = 256

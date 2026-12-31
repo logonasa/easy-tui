@@ -1,0 +1,39 @@
+# Tidy up a folder (i o): which files go where.
+
+# Leave files that appeared in the last days alone: 1 = only today's, 0 = sort everything.
+keep_days = 1
+
+# Rules are checked from top to bottom, the first match wins. Files without a rule and folders stay where they are.
+#   folder: where to put files, inside the same folder, or a full path, or from home: "~/Documents/Invoices"
+#           {year} and {month}: photos use the date taken, other files their own date
+#   ext:    file extensions
+#   name:   file names, * is any text; with both ext and name, both must match
+#
+# Your own rule, for example for invoices:
+# [[rule]]
+# folder = "Accounting/{year}"
+# name = ["*invoice*", "*receipt*"]
+
+[[rule]]
+folder = "Photos/{year}-{month}"
+ext = ["jpg", "jpeg", "heic", "heif", "png", "webp", "gif", "avif", "tif", "tiff", "bmp", "dng", "cr2", "cr3", "nef", "arw", "raf"]
+
+[[rule]]
+folder = "Videos"
+ext = ["mp4", "mov", "mkv", "avi", "webm", "m4v", "wmv", "flv", "mpg", "mpeg", "3gp"]
+
+[[rule]]
+folder = "Music"
+ext = ["mp3", "flac", "wav", "ogg", "opus", "m4a", "aac", "wma", "aiff"]
+
+[[rule]]
+folder = "Documents"
+ext = ["pdf", "doc", "docx", "odt", "rtf", "xls", "xlsx", "ods", "csv", "ppt", "pptx", "odp", "txt", "md", "epub", "fb2", "djvu", "pages", "numbers"]
+
+[[rule]]
+folder = "Archives"
+ext = ["zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst"]
+
+[[rule]]
+folder = "Programs"
+ext = ["dmg", "pkg", "exe", "msi", "deb", "rpm", "apk", "appimage", "iso"]

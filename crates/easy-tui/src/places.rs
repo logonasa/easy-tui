@@ -164,14 +164,8 @@ impl App {
 
     // ---- извлечение дисков ----
 
-    /// Диск, выбранный в боковой панели, или тот, где открыта текущая папка.
     pub fn open_eject(&mut self) {
-        let here = self.real_cwd();
-        let picked = if self.focus == Focus::Sidebar {
-            self.side_items().get(self.side).map(|(_, p)| p.path.clone()).filter(|p| self.disks.iter().any(|d| d.path == *p))
-        } else {
-            self.disks.iter().filter(|d| here.starts_with(&d.path)).max_by_key(|d| d.path.components().count()).map(|d| d.path.clone())
-        };
+        let picked = self.picked_disk();
         let Some(p) = picked else {
             return self.err(tr!("выберите диск в боковой панели (S)", "select a drive in the sidebar (S)"));
         };
@@ -187,7 +181,7 @@ impl App {
         });
     }
 
-    fn disk_name(&self, p: &std::path::Path) -> String {
+    pub fn disk_name(&self, p: &std::path::Path) -> String {
         self.disks.iter().find(|d| d.path == p).map_or_else(|| p.display().to_string(), |d| d.name.clone())
     }
 
@@ -230,16 +224,8 @@ impl App {
         self.bg(move |tx| {
             std::thread::sleep(std::time::Duration::from_millis(300));
             let r = eject::eject(&d);
-            let _ = tx.send(Msg::Ejected(name, r));
+            let _ = tx.send(Msg::Ejected(name, d, r));
         });
-    }
-
-    pub fn on_ejected(&mut self, name: String, r: Result<(), String>) {
-        self.want_disks = true;
-        match r {
-            Ok(()) => self.say(trf!("«{name}» отключён, можно вынимать", "“{name}” is safe to remove")),
-            Err(e) => self.err(format!("{name}: {e}")),
-        }
     }
 
     fn session(&self) -> Session {

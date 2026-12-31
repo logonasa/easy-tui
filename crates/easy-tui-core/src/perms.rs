@@ -232,7 +232,7 @@ mod tests {
         std::os::unix::fs::symlink(&out, top.join("link")).unwrap();
         let mode = |p: &Path| fs::metadata(p).unwrap().mode() & 0o7777;
         let (cancel, progress, undo) = (CancellationToken::new(), Progress::default(), Mutex::default());
-        let ctx = Ctx { cancel: &cancel, progress: &progress, verify_content: false, undo: &undo, plan: None };
+        let ctx = Ctx { cancel: &cancel, progress: &progress, verify_content: false, undo: &undo, plan: None, trail: None };
         let c = Change { items: vec![top.clone()], bits: bits(&[0o644]), owner: None, group: None, recursive: true };
         run(&c, &ctx).unwrap();
         assert_eq!([mode(&top), mode(&f), mode(&x), mode(&out)], [0o755, 0o644, 0o644, 0o600]);

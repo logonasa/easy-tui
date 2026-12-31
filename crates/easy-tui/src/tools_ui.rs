@@ -4,13 +4,14 @@ use crate::markdown::fit;
 use crate::preview::clean;
 #[cfg(unix)]
 use crate::tools::{Perms, COL, LABEL};
-use crate::tools::{dupe_rows, Tool, What};
+use crate::tools::{dupe_rows, tidy_rows, Tool, What};
 use crate::theme::{lerp, Palette};
 #[cfg(unix)]
 use crate::ui::edit_line;
 use crate::ui::{popup, put, row, short_path, window, SPIN};
 use easy_tui_core::dupes::Progress;
 use easy_tui_core::entry::human_size;
+use easy_tui_core::snapshot::Kind;
 use easy_tui_core::sync::Why;
 use easy_tui_core::{tr, trf};
 use ratatui::layout::Rect;
@@ -83,6 +84,17 @@ pub fn draw(f: &mut Frame, a: &App, area: Rect, t: &mut Tool) {
                 tr!("Enter — начать, Space — отметить, a — все, Tab — поменять местами", "Enter to start, Space to mark, a all, Tab to swap")
             },
         ),
+        What::Snapshot { since, .. } => (
+            match since {
+                Some(t) => trf!("{base}: с {}", "{base}: since {}", crate::preview::fmt_time(Some(*t))),
+                None => trf!("Снимок: {base}", "Snapshot: {base}"),
+            },
+            tr!("Enter — перейти, s — новый снимок, Esc — закрыть", "Enter to go there, s for a new snapshot, Esc to close"),
+        ),
+        What::Tidy { .. } => (
+            trf!("Порядок: {base}", "Tidy up: {base}"),
+            if area.width < 84 { tr!("Enter разложить · Space убрать · → раскрыть · Esc", "Enter to sort · Space to unmark · → to expand · Esc") } else { tr!("Enter разложить · Space убрать · → раскрыть · n и новые · e правила · Esc", "Enter to sort · Space to unmark · → to expand · n recent too · e rules · Esc") },
+        ),
         What::Clash(_) => return,
         #[cfg(unix)]
         What::Perms(_) => return,
@@ -97,6 +109,12 @@ pub fn draw(f: &mut Frame, a: &App, area: Rect, t: &mut Tool) {
     t.body = Rect { y: r.y + 1, height: r.height.saturating_sub(1), ..r };
     let (h, w) = (t.body.height as usize, t.body.width as usize);
     t.top = window(t.sel, h, t.len());
+    if let What::Tidy { plan, open, .. } = &t.what {
+        for (n, (g, i)) in tidy_rows(plan, open).into_iter().enumerate().skip(t.top).take(h) {
+            put(f, t.body, n - t.top, tidy_line(t, g, i, n == t.sel, w, a.icons == crate::icons::Icons::Ascii, p));
+        }
+        return;
+    }
     if let What::Dupes { groups, .. } = &t.what {
         let rows = dupe_rows(groups);
         for (n, (g, i)) in rows.iter().enumerate().skip(t.top).take(h) {
@@ -156,6 +174,45 @@ fn summary(t: &Tool) -> String {
             trf!("будет скопировано {n} ({}) · одинаковых: {}{extra}", "to copy: {n} ({}) · identical: {}{extra}", human_size(size), report.same)
         }
         What::Clash(_) => String::new(),
+        What::Tidy { plan, off, fresh, .. } => {
+            if t.busy {
+                return tr!("смотрю, что здесь лежит", "looking at what is here").into();
+            }
+            let all: Vec<_> = plan.groups.iter().flat_map(|g| &g.items).collect();
+            let on: Vec<_> = all.iter().filter(|i| !off.contains(&i.path)).collect();
+            let mut rest = vec![];
+            if plan.fresh > 0 {
+                rest.push(trf!("новых {}", "recent {}", plan.fresh));
+            }
+            if plan.unfinished > 0 {
+                rest.push(trf!("докачиваются {}", "downloading {}", plan.unfinished));
+            }
+            if plan.other > 0 {
+                rest.push(trf!("без правила {}", "no rule {}", plan.other));
+            }
+            let rest = if rest.is_empty() { String::new() } else { trf!(" · не трону: {}", " · will stay: {}", rest.join(", ")) };
+            if all.is_empty() && plan.fresh > 0 {
+                return trf!("недавних файлов: {}, их не трогаю. n — разложить и их", "recent files: {}, left alone. Press n to sort them too", plan.fresh);
+            }
+            if all.is_empty() {
+                return trf!("раскладывать нечего{rest}", "nothing to sort{rest}");
+            }
+            let size = human_size(on.iter().map(|i| i.size).sum());
+            let new = if *fresh { tr!(", вместе с новыми", ", recent included") } else { "" };
+            trf!("разложу {} из {} файлов, {size}{new}{rest}", "will sort {} of {} files, {size}{new}{rest}", on.len(), all.len())
+        }
+        What::Snapshot { rows, files, new, .. } => {
+            if t.busy {
+                return trf!("просматриваю, объектов: {}", "scanning, items: {}", files.load(Relaxed));
+            }
+            let n = |k| rows.iter().filter(|r| r.kind == k).count();
+            let skipped = new.as_ref().map_or(0, |n| n.skipped.len());
+            let skipped = if skipped > 0 { trf!(" · не просмотрено папок: {skipped}", " · folders not scanned: {skipped}") } else { String::new() };
+            if rows.is_empty() {
+                return trf!("ничего не изменилось{skipped}", "nothing has changed{skipped}");
+            }
+            trf!("+ появилось {}   ~ изменилось {}   - пропало {}{skipped}", "+ new {}   ~ changed {}   - gone {}{skipped}", n(Kind::New), n(Kind::Changed), n(Kind::Gone))
+        }
         #[cfg(unix)]
         What::Perms(_) => String::new(),
     }
@@ -163,6 +220,30 @@ fn summary(t: &Tool) -> String {
 
 fn check(on: bool) -> &'static str {
     if on { "[x] " } else { "[ ] " }
+}
+
+fn tidy_line(t: &Tool, g: usize, i: Option<usize>, on: bool, w: usize, ascii: bool, p: &Palette) -> Line<'static> {
+    let What::Tidy { plan, off, open, .. } = &t.what else { return Line::default() };
+    let x = &plan.groups[g];
+    let size = |n| (format!(" {:>6} ", human_size(n)), p.muted);
+    if let Some(i) = i {
+        let f = &x.items[i];
+        let m = !off.contains(&f.path);
+        let name = clean(&f.path.file_name().unwrap_or_default().to_string_lossy());
+        let sub = if f.sub.is_empty() { String::new() } else { format!("  {}", clean(&f.sub)) };
+        return split(vec![(check(m).into(), p.orange), ("    ".into(), p.fg), (name, if m { p.fg } else { p.muted })], vec![(sub, p.aqua), size(f.size)], on, w, p);
+    }
+    let picked: Vec<_> = x.items.iter().filter(|f| !off.contains(&f.path)).collect();
+    let (n, all) = (picked.len(), x.items.len());
+    let mark = if n == all { "[x] " } else if n == 0 { "[ ] " } else { "[~] " };
+    let arrow = match (open.contains(&x.name), ascii) {
+        (true, false) => "▾ ",
+        (false, false) => "▸ ",
+        (true, true) => "v ",
+        (false, true) => "> ",
+    };
+    let count = if n == all { trf!("файлов: {n}", "files: {n}") } else { trf!("{n} из {all}", "{n} of {all}") };
+    split(vec![(mark.into(), p.orange), (arrow.into(), p.aqua), (clean(&x.name), p.blue)], vec![(format!("  {count} "), p.fg), size(picked.iter().map(|f| f.size).sum())], on, w, p)
 }
 
 fn dupe_line(t: &Tool, g: usize, i: Option<usize>, on: bool, w: usize, p: &Palette) -> Line<'static> {
@@ -219,6 +300,24 @@ fn line(t: &Tool, n: usize, w: usize, p: &Palette) -> Line<'static> {
             };
             let name = clean(&d.rel.display().to_string()) + if d.is_dir { "/" } else { "" };
             split(vec![(check(*m).into(), p.orange), (name, if *m { p.fg } else { p.muted })], vec![(format!("  {s}"), c), (format!(" {:>6} ", human_size(d.size)), p.muted)], on, w, p)
+        }
+        What::Snapshot { rows, .. } => {
+            let r = &rows[n];
+            let (s, c) = match r.kind {
+                Kind::New => ("+ ", p.green),
+                Kind::Changed => ("~ ", p.yellow),
+                Kind::Gone => ("- ", p.red),
+            };
+            let name = clean(&r.rel.display().to_string()) + if r.is_dir { "/" } else { "" };
+            let size = match r.was {
+                _ if r.is_dir && r.inside > 0 => trf!("внутри: {}", "inside: {}", r.inside),
+                _ if r.is_dir => String::new(),
+                Some(w) => format!("{} → {}", human_size(w), human_size(r.size)),
+                None => human_size(r.size),
+            };
+            // время пропавшего — когда его меняли, а не когда удалили: показывать его здесь значило бы обмануть
+            let time = if r.kind == Kind::Gone { String::new() } else { crate::preview::fmt_time(r.mtime) };
+            split(vec![(s.into(), c), (name, if r.kind == Kind::Gone { p.muted } else { p.fg })], vec![(format!("  {size}"), p.muted), (format!("  {time:>16} "), p.muted)], on, w, p)
         }
         _ => Line::default(),
     }

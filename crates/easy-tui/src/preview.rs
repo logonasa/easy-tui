@@ -14,7 +14,7 @@ use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::Protocol;
 use ratatui_image::{FilterType, Resize};
 use std::fs::File;
-use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -814,106 +814,27 @@ impl Builder<'_> {
     // ---- документы ----
 
     fn office_text(&mut self, ext: &str) -> Result<()> {
-        let mut z = zip::ZipArchive::new(BufReader::new(File::open(self.path())?)).context(tr!("файл повреждён", "the file is damaged"))?;
-        let mut parts: Vec<String> = match ext {
-            "docx" => vec!["word/document.xml".into()],
-            "pptx" => z
-                .file_names()
-                .filter_map(|n| n.ok())
-                .filter(|n| n.starts_with("ppt/slides/slide") && n.ends_with(".xml"))
-                .map(|n| n.into_owned())
-                .collect(),
-            _ => vec!["content.xml".into()],
-        };
-        parts.sort_by(|a, b| entry::natural_cmp(a, b));
-        for (i, part) in parts.iter().enumerate() {
-            if self.lines.len() > MAX_LINES || self.cancel.is_cancelled() {
-                break;
+        use crate::docs::Kind;
+        let (path, cancel) = (self.path().to_path_buf(), self.cancel);
+        crate::docs::office(&path, ext, cancel, &mut |k, s| {
+            match k {
+                Kind::Slide => self.heading(&s),
+                Kind::Row => self.text(s),
+                Kind::Head | Kind::Para => {
+                    let st = match k {
+                        Kind::Head => Style::new().fg(self.env.pal.yellow).add_modifier(Modifier::BOLD),
+                        _ => Style::new().fg(self.env.pal.fg),
+                    };
+                    self.lines.push(Text { wrap: Wrap::Always, ..Line::styled(clean(&s), st).into() });
+                }
             }
-            if ext == "pptx" {
-                self.heading(&trf!("Слайд {}", "Slide {}", i + 1));
-            }
-            let xml = read_capped(z.by_name(part).context(tr!("неожиданная структура документа", "unexpected document structure"))?, 32 << 20)?;
-            self.office_xml(&String::from_utf8_lossy(&xml))?;
-        }
-        Ok(())
+            self.lines.len() <= MAX_LINES
+        })
     }
 
     fn heading(&mut self, s: &str) {
         let st = Style::new().fg(self.env.pal.yellow).add_modifier(Modifier::BOLD);
         self.lines.push(Line::styled(clean(s), st).into());
-    }
-
-    fn office_xml(&mut self, xml: &str) -> Result<()> {
-        use quick_xml::events::Event;
-        let mut r = quick_xml::Reader::from_str(xml);
-        let (mut cur, mut in_text, mut head, mut row, mut cells) = (String::new(), false, false, 0u32, Vec::<String>::new());
-        // в Word и PowerPoint текст лежит в <t>, в OpenDocument — прямо в <p>/<h>
-        let ooxml = !xml.contains("office:document-content");
-        loop {
-            match r.read_event()? {
-                Event::Start(e) => match e.local_name().as_ref() {
-                    "t" => in_text = true,
-                    "p" | "h" if !ooxml => {
-                        in_text = true;
-                        head = e.local_name().as_ref() == "h";
-                    }
-                    "tr" | "table-row" => {
-                        row += 1;
-                        cells.clear();
-                    }
-                    _ => {}
-                },
-                Event::Empty(e) => match e.local_name().as_ref() {
-                    "tab" => cur.push_str("    "),
-                    "s" if !ooxml => cur.push(' '),
-                    "br" | "line-break" => cur.push(' '),
-                    "pStyle" if e.attributes_raw().contains("eading") || e.attributes_raw().contains("Title") => head = true,
-                    _ => {}
-                },
-                Event::Text(t) if in_text => cur.push_str(&t),
-                Event::GeneralRef(g) if in_text => match g.resolve_char_ref()? {
-                    Some(c) => cur.push(c),
-                    None => cur.push_str(quick_xml::escape::resolve_predefined_entity(&g).unwrap_or("")),
-                },
-                Event::End(e) => match e.local_name().as_ref() {
-                    "t" => in_text = false,
-                    "p" | "h" => {
-                        in_text &= ooxml;
-                        let s = std::mem::take(&mut cur);
-                        if row > 0 {
-                            match cells.last_mut() {
-                                Some(c) => *c = format!("{c} {s}").trim().into(),
-                                None => cells.push(s),
-                            }
-                        } else {
-                            let st = if std::mem::take(&mut head) {
-                                Style::new().fg(self.env.pal.yellow).add_modifier(Modifier::BOLD)
-                            } else {
-                                Style::new().fg(self.env.pal.fg)
-                            };
-                            self.lines.push(Text { wrap: Wrap::Always, ..Line::styled(clean(&s), st).into() });
-                        }
-                    }
-                    "tc" | "table-cell" if row > 0 => cells.push(String::new()),
-                    "tr" | "table-row" => {
-                        row = row.saturating_sub(1);
-                        while cells.last().is_some_and(|c| c.is_empty()) {
-                            cells.pop();
-                        }
-                        let s = format!("│ {} │", cells.join(" │ "));
-                        cells.clear();
-                        self.text(s);
-                    }
-                    _ => {}
-                },
-                Event::Eof => return Ok(()),
-                _ => {}
-            }
-            if self.lines.len() > MAX_LINES || self.cancel.is_cancelled() {
-                return Ok(());
-            }
-        }
     }
 
     fn sheet(&mut self) -> Result<()> {

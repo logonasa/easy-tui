@@ -108,6 +108,18 @@ fn place(name: &str, path: PathBuf) -> Place {
     Place { name: name.into(), path, kind: String::new(), space: Space::Unknown, problem: None }
 }
 
+/// Имя этого компьютера без домена.
+pub fn host() -> Option<String> {
+    short_host(&sysinfo::System::host_name().ok()?)
+}
+
+fn short_host(s: &str) -> Option<String> {
+    let s: String = s.trim().chars().filter(|c| !c.is_control()).collect();
+    let ip = s.parse::<std::net::IpAddr>().is_ok();
+    let name = if ip { s.as_str() } else { s.split('.').next().unwrap_or("") };
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 pub fn home() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" }))
 }
@@ -222,6 +234,12 @@ mod tests {
         for (raw, want) in [("ext4", "ext4"), ("ntfs3", "NTFS"), ("NTFS", "NTFS"), ("exfat", "exFAT"), ("msdos", "FAT"), ("FAT32", "FAT32"), ("apfs", "APFS"), ("smbfs", "SMB"), ("nfs4", "NFS"), ("fuse.sshfs", "sshfs"), ("btrfs", "btrfs")] {
             assert_eq!(n(raw), want);
         }
+    }
+
+    #[test]
+    fn host_names() {
+        let f = |s| short_host(s).unwrap_or_default();
+        assert_eq!((f("web01.example.com"), f("MacBook-Pro.local\n"), f("10.0.0.5"), f("")), ("web01".into(), "MacBook-Pro".into(), "10.0.0.5".into(), String::new()));
     }
 
     #[cfg(unix)]

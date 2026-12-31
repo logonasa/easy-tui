@@ -15,6 +15,10 @@ A terminal file manager written in Rust: rich previews, several panels, backgrou
 
 - **Previews:** code, Markdown, images, PDF, Office documents, archives, audio and video.
 - **Quick edits** in the preview, and log files that update as they grow.
+- **Interrupted copies continue** where they stopped, even after a restart or an unplugged drive.
+- **Drive test:** real speed and real capacity of a USB stick, and which program keeps a file or drive busy.
+- **Tidy up a folder:** Downloads sorted into Photos, Documents, Archives and so on, by your own rules.
+- **Converter:** shrink a video, turn HEIC photos into JPG, extract sound to MP3.
 - **Trash as a folder:** see where each file came from and put it back.
 - **Panels:** as many as fit, with a sidebar for pinned folders and disks.
 - **Background operations:** copying, moving and archiving with progress, a speed graph, pause, speed limit and cancelling. You get a notification when a long one ends.
@@ -22,6 +26,7 @@ A terminal file manager written in Rust: rich previews, several panels, backgrou
 - **Storage:** S3 and MinIO, SMB, NFS, SFTP, FTP, WebDAV, Google Drive, OneDrive, Dropbox and more.
 - **Archives as folders:** look inside and copy out single files without extracting everything.
 - **Your own commands** on any keys, and a searchable list of everything on `F1`.
+- **The computer name** in the window title and in the bottom left corner, with its own color for each computer, so SSH windows are easy to tell apart. `show_host = false` in `config.toml` hides it.
 - **Built-in terminal** that follows the current folder, with text selection by mouse.
 - **Mouse and drag and drop**, also between windows in terminals that support it.
 - **English and Russian** interface, chosen from the system language.
@@ -71,7 +76,7 @@ easy-tui works without any of them; only the matching feature is missing.
 | fzf | `f` search (otherwise built in) | `fzf` | `fzf` | `fzf` | `winget install junegunn.fzf` | `fzf` |
 | 7-Zip | `A`, `E`, 7z/rar/iso previews | `7zip` | `7zip` | `sevenzip` | `winget install 7zip.7zip` | `7-zip` |
 | poppler | PDF previews | `poppler-utils` | `poppler-utils` | `poppler` | `scoop install poppler` | `poppler-utils` |
-| ffmpeg | media details and thumbnails, HEIC/AVIF | `ffmpeg` | `ffmpeg` | `ffmpeg` | `winget install Gyan.FFmpeg` | `ffmpeg` |
+| ffmpeg | `i v` converter, media details and thumbnails, HEIC/AVIF | `ffmpeg` | `ffmpeg` | `ffmpeg` | `winget install Gyan.FFmpeg` | `ffmpeg` |
 | rclone | `g s` storage | `rclone fuse3` | `rclone fuse3` | `rclone` | `winget install Rclone.Rclone WinFsp.WinFsp` | `rclone` |
 | LibreOffice | opening documents, `.doc` previews | `libreoffice` | `libreoffice` | `--cask libreoffice` | `winget install TheDocumentFoundation.LibreOffice` | `libreoffice` |
 
@@ -106,6 +111,12 @@ Icons need a [Nerd Font](https://www.nerdfonts.com) selected in your terminal. W
 | `A` `E` | compress, extract |
 | `L` | speed limit for copying and cloud uploads |
 | `u` | undo the last move, rename, move to trash or permission change |
+| `i h` | previous versions of a file edited here |
+| `i n` | folder snapshot: what appeared, changed or vanished |
+| `i o` | tidy up: sort the files of this folder into subfolders |
+| `i v` | convert video, photos or audio |
+| `i w` | which programs are using a file, folder or drive |
+| `i t` | test a USB drive: speed and real capacity |
 | `i u` `i d` `i c` `i s` `i p` `i f` | disk usage, duplicate files, checksums, sync, permissions, compare |
 | `` ` ``, `Ctrl+]` or `F12` | built-in terminal, return from it |
 | `J` `K` | scroll the preview, turn PDF pages |
@@ -123,12 +134,74 @@ Press `P` to go to the Processes window. The selected operation has buttons for 
 - Archiving can be paused but not limited. Uploads to a cloud can be limited but not paused.
 - When an operation longer than 10 seconds ends while you are in another window, a system notification appears. Change the time with `notify_after` in `config.toml`; `0` turns notifications off. On Linux this needs `notify-send` or a terminal with notifications. In tmux over SSH they don't appear.
 
+### Previous versions
+
+Each time you edit a file in the preview (`e`) and save it, the previous content is kept. `i h` lists the versions of the file and shows what changed in each one.
+
+- `Enter` brings a version back. The current file becomes a version too, so nothing is lost.
+- `c` saves the version next to the file, `Tab` compares it with the file as it is now.
+- Only saves made in easy-tui are kept: up to 50 per file (`keep_versions` in `config.toml`, 0 turns it off) and 200 MB in total. A renamed or moved file starts a new list.
+
+### Folder snapshot
+
+`i n` remembers the open folder with everything inside. Press it there again later to see what appeared (`+`), changed (`~`) or vanished (`-`). `Enter` goes to the file, `s` takes a new snapshot.
+
+A snapshot keeps names, sizes and times, not contents, so it cannot bring a file back.
+
+### Tidying up a folder
+
+`i o` shows how the files of the open folder, for example Downloads, would be sorted: photos by month taken (`Photos/2026-12`), then videos, music, documents, archives and programs. Nothing moves until you press `Enter`, and `u` puts everything back.
+
+- `Space` leaves a file or a whole group out, `→` and `←` expand and collapse a group.
+- Folders, unfinished downloads, files without a rule and files that appeared today stay where they are. `n` includes today's files.
+- `e` opens the rules, `tidy.toml`. You can add your own, for example invoices by year:
+
+```toml
+[[rule]]
+folder = "Accounting/{year}"
+name = ["*invoice*", "*receipt*"]
+```
+
+The first matching rule wins, so put yours above the others. If a name is taken, the file gets a number.
+
+### Converter
+
+Select one or several files and press `i v`. The arrow keys change the settings, and the window shows the approximate size of the result before you start. `Enter` starts, progress is in the Processes window, where you can pause or cancel.
+
+- **Video:** shrink to MP4 (H.264), extract sound to MP3 or without quality loss.
+- **Photos:** HEIC, AVIF, PNG, WebP and others to JPG or PNG, smaller if you like. The date and place can be removed, for example before publishing.
+- **Audio:** to MP3.
+
+The originals stay. Several photos go into a `JPG` or `PNG` folder, everything else is saved next to the original. Video and audio need ffmpeg. HEIC and AVIF are opened by macOS itself, and on other systems by ImageMagick or ffmpeg.
+
+### Resuming interrupted copies
+
+If the drive or network disappears, the disk fills up or you quit, the copy stays in the Processes window. Press `P`, then `Space` to resume it, also after a restart. `d` forgets it.
+
+- Finished files are not copied again, and a file of 8 MB or more continues from the middle. Files that might not have reached the drive are compared first.
+- In cloud storage an unfinished file starts over, because half a file cannot be added to there.
+- Extracting, copying out of an archive and moving within one drive don't resume.
+
+### Busy files and drives
+
+When a drive cannot be ejected, easy-tui lists the programs that keep it busy. `Enter` closes the selected one, and once nothing is in the way the drive is ejected. If a program doesn't react, a second `Enter` kills it and its unsaved work is lost. `i w` shows the same list for any file or folder. Programs of other users are visible only to an administrator. On Windows a file that could not be deleted opens this list too.
+
+### Testing a USB drive
+
+Select the drive in the sidebar (`S`) and press `i t`.
+
+- **Quick** measures reading and writing in about a minute.
+- **Full** fills the free space, reads everything back and shows whether the capacity is real. It can take hours, you can pause it with `Space`, and it is available only for removable drives.
+
+The test writes only to free space and removes its files. But a fake drive that lies about its size can overwrite its own files during the full test, so copy them somewhere else first.
+
 ### Search inside files
 
-Open a folder, press `g`, then `r`, and start typing. Matching lines appear with file names and line numbers.
+Open a folder, press `g`, then `r`, and start typing. Results are grouped by file, and the selected place is shown on the right.
 
 - All files in the folder and below are searched, including hidden ones. Binary files and `.git` are skipped.
-- `Enter` goes to the file and scrolls the preview to the line.
+- Text in PDF, Word (`.docx`), PowerPoint (`.pptx`) and LibreOffice (`.odt`, `.odp`) files is searched too. PDF needs `pdftotext` from poppler. Scans without a text layer cannot be searched; their number is shown above the results.
+- `↑` `↓` go from place to place, `Tab` to the next file. `Enter` or a second click opens the place in the preview: the line, the PDF page or the paragraph.
 - Lowercase text ignores case; a capital letter makes the search case-sensitive. Regular expressions work: `error|warning`.
 - Files listed in `.gitignore` are searched only if nothing was found elsewhere.
 - The first 5000 lines are shown.
@@ -298,6 +371,7 @@ Files are created on the first start in `~/.config/easy-tui/` (or `$XDG_CONFIG_H
 - `keymap.toml`: keys and your own commands (`g k`); conflicts are reported at startup;
 - `theme.toml`: colors and gradients; other palettes go to `themes/<name>.toml`;
 - `open.toml`: what files are opened with;
+- `tidy.toml`: rules for tidying up folders (`i o`);
 - `pins.toml`: pinned folders.
 
 Commented copies are in [config/](config).

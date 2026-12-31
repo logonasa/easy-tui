@@ -114,7 +114,7 @@ fn pump(mut r: impl Read, ctx: &Ctx) -> String {
 }
 
 /// Замораживает процесс на время паузы или пускает дальше. Процесс ещё не дождались, его номер занят им.
-fn suspend(k: &Child, on: bool) {
+pub(crate) fn suspend(k: &Child, on: bool) {
     #[cfg(unix)]
     // SAFETY: сигнал своему дочернему процессу
     unsafe {

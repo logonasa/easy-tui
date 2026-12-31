@@ -8,7 +8,7 @@ use anyhow::{bail, Context, Result};
 use crossterm::event::{MouseButton, MouseEventKind};
 use easy_tui_core::entry::human_size;
 use easy_tui_core::keymap::{Code, Key};
-use easy_tui_core::{arcfs, state, storage, tr, trf};
+use easy_tui_core::{arcfs, state, storage, tr, trf, versions};
 use encoding_rs::Encoding;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
@@ -459,10 +459,18 @@ impl Editor {
 }
 
 /// Записывает правку. Файл остаётся тем же: права, владелец, метки и ссылки на него не меняются.
-fn save(path: &Path, disk: &[u8], new: &[u8], force: bool) -> Result<bool> {
+/// Прежнее содержимое остаётся среди прошлых версий, `keep` — сколько их хранить.
+fn save(path: &Path, disk: &[u8], new: &[u8], force: bool, keep: usize) -> Result<bool> {
     let now = fs::read(path);
     if !force && now.as_deref().ok() != Some(disk) {
         return Ok(false);
+    }
+    if let (Ok(old), Some(dir)) = (&now, versions::default_dir().filter(|_| keep > 0)) {
+        if old != new {
+            let at = fs::metadata(path).and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::now());
+            // сохранить правку важнее, чем прошлую версию
+            let _ = versions::keep(&dir, path, old, at, keep);
+        }
     }
     if storage::is_remote(path) {
         fs::write(path, new)?;
@@ -494,6 +502,23 @@ fn save(path: &Path, disk: &[u8], new: &[u8], force: bool) -> Result<bool> {
     Ok(true)
 }
 
+/// Возвращает прошлую версию на место файла или, если `beside`, кладёт рядом и отдаёт путь.
+pub fn put_version(path: &Path, v: &versions::Version, beside: bool, keep: usize) -> Result<Option<PathBuf>> {
+    let b = versions::read(v)?;
+    if beside {
+        return put_beside(path, &b).map(Some);
+    }
+    save(path, &[], &b, true, keep)?;
+    Ok(None)
+}
+
+fn put_beside(path: &Path, b: &[u8]) -> Result<PathBuf> {
+    let dir = path.parent().context("no parent")?;
+    let to = easy_tui_core::naming::reserve(dir, path.file_name().context("no name")?, false)?;
+    fs::write(&to, b)?;
+    Ok(to)
+}
+
 impl App {
     pub fn open_editor(&mut self) {
         let Some(e) = self.panel().current().cloned() else { return };
@@ -505,7 +530,7 @@ impl App {
         }
         // курсор встаёт на строку, которую сейчас читают
         let line = self.preview.as_ref().filter(|_| self.preview_ready()).and_then(|p| {
-            let found = self.reveal.as_ref().filter(|r| r.0 == e.path).map(|r| r.1);
+            let found = self.reveal.as_ref().filter(|r| r.0 == e.path).and_then(|r| if let crate::docs::Spot::Line(n) = r.1 { Some(n) } else { None });
             found.or_else(|| p.lines.get(self.preview_scroll..)?.iter().zip(&p.rows[self.preview_scroll..]).find(|x| x.1.skip > 0)?.0.spans.first()?.content.trim().parse().ok())
         });
         let pal = self.pal.clone();
@@ -556,15 +581,13 @@ impl App {
         };
         e.saving = true;
         let (path, disk) = (e.path.clone(), e.disk.clone());
+        let keep = self.set.config.keep_versions;
         self.bg(move |tx| {
             let r = (|| -> Result<Saved> {
                 if beside {
-                    let dir = path.parent().context("no parent")?;
-                    let to = easy_tui_core::naming::reserve(dir, path.file_name().context("no name")?, false)?;
-                    fs::write(&to, &new)?;
-                    return Ok(Saved::Beside(to));
+                    return Ok(Saved::Beside(put_beside(&path, &new)?));
                 }
-                Ok(if save(&path, &disk, &new, force)? { Saved::Done(new) } else { Saved::Changed })
+                Ok(if save(&path, &disk, &new, force, keep)? { Saved::Done(new) } else { Saved::Changed })
             })();
             let _ = tx.send(Msg::Saved(path, r.unwrap_or_else(|e| Saved::Failed(format!("{e:#}")))));
         });
@@ -912,15 +935,15 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("f");
         fs::write(&p, "long old text").unwrap();
-        assert!(save(&p, b"long old text", b"new", false).unwrap());
+        assert!(save(&p, b"long old text", b"new", false, 0).unwrap());
         assert_eq!(fs::read(&p).unwrap(), b"new");
         fs::write(&p, "theirs").unwrap();
-        assert!(!save(&p, b"new", b"mine", false).unwrap());
+        assert!(!save(&p, b"new", b"mine", false, 0).unwrap());
         assert_eq!(fs::read(&p).unwrap(), b"theirs");
-        assert!(save(&p, b"new", b"mine", true).unwrap());
+        assert!(save(&p, b"new", b"mine", true, 0).unwrap());
         // файл удалили: молча не создаём
         fs::remove_file(&p).unwrap();
-        assert!(!save(&p, b"mine", b"x", false).unwrap() && !p.exists());
+        assert!(!save(&p, b"mine", b"x", false, 0).unwrap() && !p.exists());
         #[cfg(unix)]
         {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -929,7 +952,7 @@ mod tests {
             let l = d.path().join("link");
             std::os::unix::fs::symlink(&p, &l).unwrap();
             let ino = p.metadata().unwrap().ino();
-            assert!(save(&l, b"1", b"22", false).unwrap());
+            assert!(save(&l, b"1", b"22", false, 0).unwrap());
             let m = p.metadata().unwrap();
             assert_eq!((m.ino(), m.mode() & 0o777, m.len()), (ino, 0o640, 2));
             assert!(l.symlink_metadata().unwrap().is_symlink());

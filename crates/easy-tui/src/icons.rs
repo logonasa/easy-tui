@@ -80,8 +80,10 @@ impl Icons {
             Kind::Trash => self.pick("\u{f1f8}", "♺", "tr"),
             Kind::Delete => self.pick("\u{f00d}", "✖", "rm"),
             Kind::Compress => self.pick("\u{f410}", "▤", "7z"),
+            Kind::Convert => self.pick("\u{f1c8}", "▶", "av"),
             Kind::Undo => self.pick("\u{f0e2}", "↶", "<-"),
             Kind::Restore => self.pick("\u{f0e2}", "↶", "<-"),
+            Kind::Test => self.pick("\u{f0a0}", "◉", "ok"),
             #[cfg(unix)]
             Kind::Perms => self.pick("\u{f084}", "⚿", "ch"),
             Kind::Extract => self.pick("\u{f0c6}", "▥", "un"),

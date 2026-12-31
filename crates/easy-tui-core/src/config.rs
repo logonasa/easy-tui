@@ -9,19 +9,21 @@ use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Файлы по умолчанию: config, theme, open.
-const EN: [&str; 3] = [
+/// Файлы по умолчанию: config, theme, open, tidy.
+const EN: [&str; 4] = [
     include_str!("../../../config/config.toml"),
     include_str!("../../../config/theme.toml"),
     include_str!("../../../config/open.toml"),
+    include_str!("../../../config/tidy.toml"),
 ];
-const RU: [&str; 3] = [
+const RU: [&str; 4] = [
     include_str!("../../../config/ru/config.toml"),
     include_str!("../../../config/ru/theme.toml"),
     include_str!("../../../config/ru/open.toml"),
+    include_str!("../../../config/ru/tidy.toml"),
 ];
 
-fn shipped() -> [&'static str; 3] {
+pub(crate) fn shipped() -> [&'static str; 4] {
     if lang::russian() { RU } else { EN }
 }
 
@@ -34,6 +36,7 @@ pub struct Config {
     pub pixel_badge: bool,
     pub graphics: String,
     pub mouse: bool,
+    pub show_host: bool,
     pub drag_and_drop: bool,
     pub drop_action: String,
     pub confirm_remote_drop: bool,
@@ -52,6 +55,7 @@ pub struct Config {
     pub git_status: bool,
     pub workers: usize,
     pub verify_content: bool,
+    pub keep_versions: usize,
     pub notify_after: u64,
     pub preview_text_kb: u64,
     pub preview_line_numbers: bool,
@@ -82,6 +86,7 @@ impl Default for Config {
             pixel_badge: false,
             graphics: "auto".into(),
             mouse: true,
+            show_host: true,
             drag_and_drop: true,
             drop_action: "ask".into(),
             confirm_remote_drop: true,
@@ -100,6 +105,7 @@ impl Default for Config {
             git_status: true,
             workers: 2,
             verify_content: false,
+            keep_versions: 50,
             notify_after: 10,
             preview_text_kb: 256,
             preview_line_numbers: true,
@@ -281,12 +287,13 @@ pub fn load(dir: &Path) -> Result<Settings> {
     let language = toml::from_str::<toml::Table>(&old).ok().and_then(|t| Some(t.get("language")?.as_str()?.to_string()));
     lang::set(lang::choose(language.as_deref().unwrap_or("auto"), &old));
     if fs::create_dir_all(dir).is_ok() {
-        let [config, theme, open] = shipped();
+        let [config, theme, open, tidy] = shipped();
         let keymap = keymap::default_toml();
         for (n, text) in [
             ("config.toml", config),
             ("theme.toml", theme),
             ("open.toml", open),
+            ("tidy.toml", tidy),
             ("keymap.toml", &keymap),
         ] {
             let p = dir.join(n);
@@ -368,7 +375,8 @@ mod tests {
 
     #[test]
     fn shipped_files_equal_builtin_defaults() {
-        for [c, t, o] in [EN, RU] {
+        for [c, t, o, d] in [EN, RU] {
+            assert!(toml::from_str::<crate::tidy::Rules>(d).unwrap().rules.len() > 5);
             let c: Config = toml::from_str(c).unwrap();
             assert_eq!(format!("{c:?}"), format!("{:?}", Config::default()));
             let t: Theme = toml::from_str(t).unwrap();

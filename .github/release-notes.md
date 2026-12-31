@@ -1,11 +1,16 @@
 A terminal file manager with previews, panels and background operations. English and Russian interface.
 
-## What's new in 0.9.0
+## What's new in 0.10.0
 
-- **Pause any operation.** Press `Space` in the Processes window or click the button. While one operation is paused, the next one in the queue starts.
-- **Speed limit (`L`).** Choose 1, 5 or 20 MB/s or type your own, for everything including cloud uploads or for a single copy.
-- **Operation details (`Enter`).** A large window with a speed graph, the current file, the number of files and the time left.
-- **Notifications.** When an operation longer than 10 seconds ends while you are in another window, your system tells you. Change the time or turn it off with `notify_after` in the settings.
+- **Interrupted copies continue.** If the drive or network disappears, the disk fills up or you quit, press `P`, then `Space` to go on from the same place, even after a restart.
+- **Who is using it (`i w`).** If a drive cannot be ejected, see which programs keep it busy and close them right there. Works for files and folders too.
+- **Search inside PDF and Word (`g r`).** PowerPoint and LibreOffice files too. Results are grouped by file, with the found place shown next to them.
+- **Tidy up a folder (`i o`).** Sorts Downloads into folders, photos by month. You see the plan first, and `u` puts everything back. The rules are yours to change.
+- **Converter (`i v`).** Shrink a video, turn iPhone photos into JPG, extract sound to MP3. The expected size is shown before you start.
+- **Previous versions (`i h`).** Every save in the built-in editor keeps the old content. See what changed and bring any version back.
+- **Folder snapshot (`i n`).** Remember a folder and later see what appeared, changed or vanished.
+- **Computer name on every window.** It is in the window title and at the bottom left, in its own color, so SSH windows no longer get mixed up.
+- **USB drive test (`i t`).** Real reading and writing speed, and whether the capacity is real or the drive is a fake.
 
 ## Downloads
 
@@ -42,12 +47,17 @@ To start: `easy-tui`. To update: download the new file and repeat the first comm
 
 ---
 
-## Что нового в 0.9.0
+## Что нового в 0.10.0
 
-- **Пауза для любой операции.** `Space` в окне Processes или кнопка мышью. Пока одна операция на паузе, начинается следующая из очереди.
-- **Лимит скорости (`L`).** 1, 5, 20 МБ/с или своё значение: для всего сразу, включая выгрузку в облака, или для одного копирования.
-- **Подробности операции (`Enter`).** Большое окно с графиком скорости, текущим файлом, числом файлов и оставшимся временем.
-- **Уведомления.** Если операция шла дольше 10 секунд и закончилась, пока вы в другом окне, система об этом скажет. Время меняет `notify_after` в настройках, там же можно выключить.
+- **Докачка.** Если пропал диск или сеть, кончилось место или вы закрыли программу, нажмите `P`, затем `Space`, и копирование продолжится с того же места, даже после перезапуска.
+- **Кто держит (`i w`).** Если флешка не извлекается, видно, какие программы её заняли, и их можно закрыть прямо там. Работает и для файлов с папками.
+- **Поиск внутри PDF и Word (`g r`).** А ещё в PowerPoint и LibreOffice. Найденное собрано по файлам, рядом видно само место.
+- **Порядок в папке (`i o`).** Раскладывает Загрузки по папкам, фото по месяцам. Сначала показывает план, `u` возвращает всё как было. Правила можно менять.
+- **Преобразование (`i v`).** Сжать видео, превратить фото с iPhone в JPG, вытащить звук в MP3. Сколько займёт результат, видно заранее.
+- **Прошлые версии (`i h`).** Каждое сохранение во встроенном редакторе оставляет прежнее содержимое. Видно, что менялось, и любую версию можно вернуть.
+- **Снимок папки (`i n`).** Запомните папку, а позже увидите, что в ней появилось, изменилось и пропало.
+- **Имя компьютера на каждом окне.** В заголовке и слева внизу, у каждого имени свой цвет: окна разных серверов по SSH больше не перепутать.
+- **Проверка флешки (`i t`).** Настоящая скорость чтения и записи и честный ли объём, или это подделка.
 
 ### Установка на Arch Linux, Manjaro, EndeavourOS
 

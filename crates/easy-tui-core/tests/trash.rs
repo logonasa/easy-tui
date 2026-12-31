@@ -17,7 +17,7 @@ fn list_restore_purge() {
     fs::write(home.join("dir/sub/x"), "x").unwrap();
     fs::write(home.join(".hidden"), "h").unwrap();
     std::os::unix::fs::symlink("/nowhere", home.join("link")).unwrap();
-    let mut m = Manager::new(Options { workers: 1, verify_content: false, seven_zip: None }, |_| {});
+    let mut m = Manager::new(Options { workers: 1, verify_content: false, seven_zip: None, copies: None }, |_| {});
     let mut run = |j: Job| {
         let t = m.submit(j);
         while t.active() {

@@ -81,6 +81,10 @@ sync_panels        = ["i s"]  # Copy new files to the other panel
 duplicates         = ["i d"]  # Find duplicate files
 permissions        = ["i p"]  # Permissions and owner
 diff               = ["i f"]  # Compare two files, or a file with git
+file_versions      = ["i h"]  # Previous versions of a file
+folder_snapshot    = ["i n"]  # Folder snapshot: what has changed
+tidy_folder        = ["i o"]  # Tidy up: sort files into folders
+convert            = ["i v"]  # Convert video, photos or audio
 
 # Go to
 go_home            = ["g h"]  # Home folder
@@ -95,6 +99,8 @@ follow_link        = ["g l"]  # Follow symlink
 # Other
 pin                = ["m"]  # Pin or unpin folder
 toggle_hidden      = ["."]  # Hidden files
+who_holds          = ["i w"]  # What is using a file or drive
+drive_test         = ["i t"]  # Test a drive: speed and capacity
 eject              = ["f2"]  # Safely eject a drive
 refresh            = ["f5"]  # Refresh folder
 edit_keys          = ["g k"]  # Edit keys and your own commands

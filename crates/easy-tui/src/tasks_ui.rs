@@ -1,5 +1,6 @@
 //! Окно Processes: пауза, лимит скорости и подробности операции.
-use crate::app::{App, Focus, Modal};
+use crate::app::{App, Focus, Modal, Msg};
+use easy_tui_core::resume::{self, Trail};
 use crate::edit::Edit;
 use crate::icons::Icons;
 use crate::markdown::fit;
@@ -93,7 +94,7 @@ fn parse_rate(s: &str) -> Option<u64> {
 }
 
 /// Последние `w` замеров столбиками; высота — от самого быстрого.
-fn graph(v: &[u64], w: usize, ascii: bool) -> String {
+pub fn graph(v: &[u64], w: usize, ascii: bool) -> String {
     const UP: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
     const PLAIN: [&str; 8] = ["_", ".", ":", "-", "=", "+", "*", "#"];
     let v = &v[v.len().saturating_sub(w)..];
@@ -109,7 +110,7 @@ impl App {
     /// Замеры для графика и «ещё 4 мин».
     pub fn sample_speed(&self) {
         for t in self.tasks.tasks.iter().filter(|t| t.in_bytes() && t.status() == Status::Running) {
-            t.flow().sample(t.progress.done.load(Relaxed));
+            t.flow().sample(t.moved());
         }
     }
 
@@ -119,6 +120,7 @@ impl App {
         match (a, cur) {
             (Action::Open | Action::EnterDir, Some(t)) => self.modal = Some(Modal::Task { id: t.id, scroll: 0 }),
             (Action::Toggle, Some(t)) => self.toggle_pause(&t),
+            (Action::Trash, Some(t)) if t.interrupted() => self.forget_copy(t.id),
             (Action::Trash, Some(t)) if t.active() => self.tasks.cancel(&t),
             (Action::Trash, Some(t)) => self.tasks.tasks.retain(|x| x.id != t.id),
             (Action::SpeedLimit, _) => self.open_limit(None),
@@ -138,7 +140,41 @@ impl App {
     fn toggle_pause(&mut self, t: &Task) {
         if t.active() {
             self.tasks.pause(t, !t.paused());
+        } else if t.interrupted() {
+            match self.tasks.resume(t.id) {
+                // подробности остаются открытыми, но уже новой операции
+                Some(n) => {
+                    if let Some(Modal::Task { id, .. }) = &mut self.modal {
+                        *id = n.id;
+                    }
+                }
+                None => {
+                    self.forget_copy(t.id);
+                    self.err(tr!("журнал этого копирования пропал: вставьте файлы заново", "the record of this copy is gone: paste the files again"));
+                }
+            }
         }
+    }
+
+    /// Что скопировано, остаётся на месте; убирается только недописанный файл.
+    fn forget_copy(&mut self, id: u64) {
+        if let Some(t) = self.tasks.forget(id) {
+            self.bg(move |_| t.discard());
+        }
+        self.task_sel = self.task_sel.min(self.tasks.tasks.len().saturating_sub(1));
+        if matches!(self.modal, Some(Modal::Task { id: x, .. }) if x == id) {
+            self.modal = None;
+        }
+    }
+
+    /// Ищет копирования, прерванные в прошлый раз.
+    pub fn find_unfinished(&self) {
+        self.bg(|tx| {
+            let v = resume::default_dir().map(|d| Trail::scan(&d)).unwrap_or_default();
+            if !v.is_empty() {
+                let _ = tx.send(Msg::Unfinished(v));
+            }
+        });
     }
 
     /// `back` — операция, из подробностей которой открыли выбор.
@@ -226,12 +262,21 @@ impl App {
     }
 
     /// `true` — окно остаётся открытым.
-    pub fn details_key(&mut self, id: u64, scroll: &mut usize, k: Key) -> bool {
-        let Some(t) = self.task(id) else { return false };
+    pub fn details_key(&mut self, id: &mut u64, scroll: &mut usize, k: Key) -> bool {
+        let Some(t) = self.task(*id) else { return false };
         match k.code {
-            Code::Char(' ') => self.toggle_pause(&t),
-            Code::Char('L' | 'l') if t.active() => {
-                self.open_limit(Some(id));
+            Code::Char(' ') => {
+                self.toggle_pause(&t);
+                if let Some(n) = self.tasks.tasks.iter().find(|n| t.interrupted() && n.items == t.items && n.id > t.id) {
+                    *id = n.id;
+                }
+            }
+            Code::Char('d') if t.interrupted() => {
+                self.forget_copy(*id);
+                return false;
+            }
+            Code::Char('L' | 'l') if t.active() && t.kind != Kind::Test => {
+                self.open_limit(Some(*id));
                 return false;
             }
             Code::Char('d') if t.active() => self.tasks.cancel(&t),
@@ -250,6 +295,7 @@ impl App {
             let Some(t) = self.task(*id) else { return true };
             match b {
                 Button::Pause => self.toggle_pause(&t),
+                Button::Cancel if t.interrupted() => self.forget_copy(t.id),
                 Button::Cancel => self.tasks.cancel(&t),
                 Button::Limit => {
                     let back = matches!(self.modal, Some(Modal::Task { .. })).then_some(*id);
@@ -297,7 +343,13 @@ fn mark(a: &App, t: &Task) -> (&'static str, ratatui::style::Color) {
         Status::Done => (if ascii { "+" } else { "✓" }, p.green),
         Status::Failed(_) => (if ascii { "x" } else { "✗" }, p.red),
         Status::Cancelled => (if ascii { "-" } else { "⊘" }, p.orange),
+        Status::Interrupted(_) => (if ascii { "=" } else { "⏸" }, p.orange),
     }
+}
+
+fn left(t: &Task) -> String {
+    let n = t.progress.total.load(Relaxed).saturating_sub(t.progress.done.load(Relaxed));
+    if t.in_bytes() { trf!(" · осталось {}", " · {} left", amount(n)) } else { String::new() }
 }
 
 fn info(t: &Task) -> String {
@@ -305,11 +357,8 @@ fn info(t: &Task) -> String {
         Status::Failed(e) => clean(e.lines().next().unwrap_or("")),
         Status::Cancelled => tr!("отменено", "cancelled").into(),
         Status::Done => String::new(),
-        _ if t.paused() => {
-            let left = t.progress.total.load(Relaxed).saturating_sub(t.progress.done.load(Relaxed));
-            let rest = if t.in_bytes() { trf!(" · осталось {}", " · {} left", amount(left)) } else { String::new() };
-            tr!("пауза", "paused").to_string() + &rest
-        }
+        Status::Interrupted(_) => tr!("прервано", "interrupted").to_string() + &left(t),
+        _ if t.paused() => tr!("пауза", "paused").to_string() + &left(t),
         Status::Queued => tr!("в очереди", "queued").into(),
         Status::Running => {
             let mut v = vec![];
@@ -326,7 +375,7 @@ fn info(t: &Task) -> String {
 
 fn bar(a: &App, t: &Task, w: usize) -> Vec<Span<'static>> {
     let p = &a.pal;
-    let dull = t.paused() || matches!(t.status(), Status::Failed(_) | Status::Cancelled);
+    let dull = t.paused() || matches!(t.status(), Status::Failed(_) | Status::Cancelled | Status::Interrupted(_));
     let full = (t.ratio() * w as f64).round() as usize;
     let (on, off) = if a.icons == Icons::Ascii { ("#", ".") } else { ("█", "░") };
     let cell = |x: usize| match x < full {
@@ -345,18 +394,20 @@ fn buttons(f: &mut Frame, a: &mut App, r: Rect, t: &Task) {
         return;
     }
     let (p, ascii) = (a.pal.clone(), a.icons == Icons::Ascii);
-    let pause = match (t.paused(), ascii) {
+    let stopped = t.interrupted();
+    let pause = match (t.paused() || stopped, ascii) {
         (true, false) => tr!("▶ Продолжить", "▶ Resume"),
         (true, true) => tr!("> Продолжить", "> Resume"),
         (false, false) => tr!("⏸ Пауза", "⏸ Pause"),
         (false, true) => tr!("= Пауза", "= Pause"),
     };
     let mut v = vec![(pause.to_string(), Button::Pause, p.yellow)];
-    if matches!(t.kind, Kind::Copy | Kind::Move) {
+    if matches!(t.kind, Kind::Copy | Kind::Move) && !stopped {
         let s = trf!("{} Лимит: {}", "{} Limit: {}", if ascii { "v" } else { "▼" }, rate(t.flow().limit()));
         v.push((s, Button::Limit, p.aqua));
     }
-    v.push((trf!("{} Отменить", "{} Cancel", if ascii { "x" } else { "✕" }), Button::Cancel, p.red));
+    let x = if ascii { "x" } else { "✕" };
+    v.push((if stopped { trf!("{x} Забыть", "{x} Forget") } else { trf!("{x} Отменить", "{x} Cancel") }, Button::Cancel, p.red));
     let mut x = r.x;
     for (s, b, c) in v {
         let at = Rect { x, width: s.width() as u16, height: 1, ..r };
@@ -384,7 +435,7 @@ pub fn processes(f: &mut Frame, a: &mut App, r: Rect) {
         return;
     }
     // под выбранной операцией ещё строка с кнопками
-    let extra = ts.get(a.task_sel).is_some_and(|t| t.active()) as usize;
+    let extra = ts.get(a.task_sel).is_some_and(|t| t.active() || t.interrupted()) as usize;
     let fits = ((inner.height as usize).saturating_sub(extra) / 2).max(1);
     let off = window(a.task_sel, fits, ts.len());
     let w = inner.width as usize;
@@ -423,7 +474,7 @@ pub fn processes(f: &mut Frame, a: &mut App, r: Rect) {
         let at = Rect { y: inner.y + row as u16, height: 2, ..inner };
         a.areas.tasks.rows.push((at.intersection(inner), k));
         row += 2;
-        if sel && t.active() {
+        if sel && (t.active() || t.interrupted()) {
             if row < inner.height as usize {
                 let at = Rect { x: inner.x + 2, y: inner.y + row as u16, width: inner.width.saturating_sub(2), height: 1 };
                 buttons(f, a, at, t);
@@ -439,18 +490,31 @@ pub fn details(f: &mut Frame, a: &mut App, area: Rect, id: u64, scroll: &mut usi
     a.areas.tasks = Spots::default();
     let Some(t) = a.task(id) else { return };
     let st = t.status();
-    let hint = if t.active() {
+    let test = t.kind == Kind::Test;
+    let hint = if t.interrupted() {
+        tr!("Пробел продолжить · d забыть · Esc закрыть", "Space resume · d forget · Esc close")
+    } else if t.active() && test {
+        tr!("Пробел пауза · d прервать · Esc свернуть", "Space pause · d stop · Esc hide")
+    } else if t.active() {
         tr!("Пробел пауза · L лимит · d отменить · Esc свернуть", "Space pause · L limit · d cancel · Esc close")
     } else {
         tr!("Esc закрыть", "Esc to close")
     };
     let width = 70.min(area.width);
     let errors: Vec<Line> = match &st {
-        Status::Failed(e) => e.lines().flat_map(|l| crate::preview::wrap(Line::raw(clean(l)), width.saturating_sub(4) as usize, 0)).collect(),
+        Status::Failed(e) if !test => e.lines().flat_map(|l| crate::preview::wrap(Line::raw(clean(l)), width.saturating_sub(4) as usize, 0)).collect(),
         _ => vec![],
     };
     let h = if errors.is_empty() { 11 } else { (errors.len() as u16 + 6).min(area.height * 2 / 3).max(11) };
-    let r = popup(f, area, width, h, &clean(&t.title), hint, &p);
+    let name = if test { trf!("Проверка: {}", "Test: {}", clean(&t.title)) } else { clean(&t.title) };
+    let r = popup(f, area, width, h, &name, hint, &p);
+    if test {
+        crate::drives::draw_test(f, Rect { y: r.y + 1, height: r.height.saturating_sub(1), ..r }, &t, a.icons, &p);
+        if t.active() && r.height > 7 {
+            buttons(f, a, Rect { y: r.y + 7, height: 1, ..r }, &t);
+        }
+        return;
+    }
     let (sign, mc) = mark(a, &t);
     let muted = Style::new().fg(p.muted);
     let (done, total) = (t.progress.done.load(Relaxed), t.progress.total.load(Relaxed));
@@ -459,7 +523,7 @@ pub fn details(f: &mut Frame, a: &mut App, area: Rect, id: u64, scroll: &mut usi
         head.push(Span::raw(trf!("   {} из {}", "   {} of {}", amount(done.min(total)), amount(total))));
         let (n, all) = (t.progress.files.load(Relaxed), t.progress.files_total.load(Relaxed));
         head.push(Span::styled(trf!("   файлов {n} из {all}", "   files {n} of {all}"), muted));
-    } else if total > 0 && !matches!(t.kind, Kind::Compress | Kind::Extract) {
+    } else if total > 0 && !matches!(t.kind, Kind::Compress | Kind::Extract | Kind::Convert) {
         head.push(Span::raw(trf!("   {done} из {total}", "   {done} of {total}")));
     }
     put(f, r, 1, Line::from(head));
@@ -478,6 +542,8 @@ pub fn details(f: &mut Frame, a: &mut App, area: Rect, id: u64, scroll: &mut usi
         put(f, r, 4, Line::from(vec![Span::styled(s, Style::new().fg(p.fg)), Span::raw(" "), Span::styled(g, Style::new().fg(p.aqua))]));
     }
     let time = match (&st, t.eta()) {
+        (Status::Interrupted(e), _) if e.is_empty() => tr!("прервано, когда программа закрылась", "interrupted when the program closed").to_string(),
+        (Status::Interrupted(e), _) => clean(e),
         _ if t.paused() => tr!("на паузе", "paused").to_string(),
         (Status::Queued, _) => tr!("ждёт очереди", "waiting in the queue").into(),
         (Status::Running, Some(d)) => trf!("ещё {}   прошло {}", "{} left   {} elapsed", lasts(d), lasts(t.elapsed())),
@@ -491,7 +557,7 @@ pub fn details(f: &mut Frame, a: &mut App, area: Rect, id: u64, scroll: &mut usi
         let s = trf!("сейчас: {}", "now: {}", clean(&now));
         put(f, r, 6, Line::styled(fit(&s, s.width().min(r.width as usize)), muted));
     }
-    if t.active() && r.height > 8 {
+    if (t.active() || t.interrupted()) && r.height > 8 {
         buttons(f, a, Rect { y: r.y + 8, height: 1, ..r }, &t);
     }
 }

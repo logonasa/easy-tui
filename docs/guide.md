@@ -60,10 +60,13 @@ Icons need a [Nerd Font](https://www.nerdfonts.com) selected in your terminal. W
 | `g t` | open the trash: restore, delete for good, empty |
 | `e` | edit text right in the preview |
 | `r` `a` | rename (several files open in your editor), create (`name/` makes a folder) |
+| `R` | rename the selected files by rules: replace, number, date |
 | `f` | find a file by name in this folder and below (fzf) |
 | `F` | filter the list as you type; an empty filter shows everything |
 | `/` `n` `N` | jump to a matching name, next, previous |
 | `g r` | search inside files |
+| `g R` | replace text in many files at once; from `g r`, press `Ctrl+r` |
+| `g w` | find files by kind, size and date |
 | `g s` | network and cloud storage |
 | `g f` | frequent folders: type a few letters to go there |
 | `g k` | edit keys and your own commands |
@@ -73,7 +76,7 @@ Icons need a [Nerd Font](https://www.nerdfonts.com) selected in your terminal. W
 | `Enter` on an archive | open it as a folder, extract it or open it in another app; `→` opens it right away |
 | `A` `E` | compress, extract |
 | `L` | speed limit for copying and cloud uploads |
-| `u` | undo the last move, rename, move to trash or permission change |
+| `u` | undo the last move, rename, text replacement, move to trash or permission change |
 | `i h` | previous versions of a file edited here |
 | `i n` | folder snapshot: what appeared, changed or vanished |
 | `i o` | tidy up: sort the files of this folder into subfolders |
@@ -182,6 +185,35 @@ Open a folder, press `g`, then `r`, and start typing. Results are grouped by fil
 - Lowercase text ignores case; a capital letter makes the search case-sensitive. Regular expressions work: `error|warning`.
 - Files listed in `.gitignore` are searched only if nothing was found elsewhere.
 - The first 5000 lines are shown.
+
+### Replacing text in files
+
+Find the text with `g r` and press `Ctrl+r`, or open the window right away with `g` and then `R`. Type the new text. Every place is shown as two lines: `-` as it is, `+` as it will be. No file changes until you press `Enter` in the list.
+
+- `Enter` or `Tab` goes from the fields to the list. `Space` or a click on the checkbox skips a line, or the whole file when you are on its name.
+- `u` brings the old text back. A file edited since then is left alone, and easy-tui tells you so.
+- The search can be a regular expression. Groups are inserted as `$1`, `$2`: `(\w+)@old` → `$1@new`. Without groups, `$` is just a dollar sign.
+- PDF and Office documents, binary files, UTF-16 and files over 20 MB are not changed. The encoding and line endings stay the same.
+
+### Finding files by kind, size and date
+
+`g w` searches this folder and everything below it. `↑` `↓` choose a field, `←` `→` change its value, and the list updates right away.
+
+- **Name:** a part of the name or a pattern such as `*.mov` or `report*2026*`. It can stay empty.
+- **Kind, size, date:** for example, videos over 1 GB not changed for more than a year. **First** sets the order: newest, largest or by name.
+- `Tab` goes to the list. `Enter` goes to the file. `Space` marks it, `Ctrl+a` marks everything, and the bottom line shows how much space that is. You can copy (`Ctrl+c`), cut (`Ctrl+x`), trash (`d`) or permanently delete (`D`) what you marked.
+
+### Renaming by rules
+
+Select files and press `R`. The new name of each file is shown below the fields as you type.
+
+<img src="images/en/rename.webp" alt="Renaming by rules" width="700">
+
+- **Find** and **Replace** change a part of the name. If “Find” is empty, the whole name is replaced. The extension stays.
+- **At start** and **At end** add text, **Number** numbers the files in order, **Letters** changes the case.
+- The fields accept `{date}`, `{year}`, `{folder}`, `{name}` and `{n}`. The date comes from the photo itself or, if it has none, from the modification time.
+- Names that won't work are red: used twice, already taken or not valid. While there are any, `Enter` renames nothing.
+- `u` brings the old names back. Plain `r` works as before.
 
 ### When names are taken
 

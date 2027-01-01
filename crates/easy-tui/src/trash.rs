@@ -23,7 +23,7 @@ fn allowed(a: Action, root: bool) -> bool {
     use Action::*;
     let inside = matches!(
         a,
-        Cut | PasteOver | PasteNew | Create | Rename | Trash | Delete | Compress | Extract | Edit | Fzf | ContentSearch | DiskUsage | Checksums | SyncPanels | Duplicates | Permissions | WhoHolds | DriveTest | Versions | Snapshot | Tidy | Convert | Pin
+        Cut | PasteOver | PasteNew | Create | Rename | Trash | Delete | Compress | Extract | Edit | Fzf | ContentSearch | Replace | Where | RenameMany | DiskUsage | Checksums | SyncPanels | Duplicates | Permissions | WhoHolds | DriveTest | Versions | Snapshot | Tidy | Convert | Pin
     );
     !inside && !(root && matches!(a, Copy | CopyPath | Diff | FollowLink))
 }

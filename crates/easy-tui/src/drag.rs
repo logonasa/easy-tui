@@ -435,6 +435,9 @@ impl App {
             Some(Modal::Versions(_)) => return self.versions_mouse(k, at),
             Some(Modal::Grep(_)) => return self.grep_mouse(k, at),
             Some(Modal::Convert(_)) => return self.convert_mouse(k, at),
+            Some(Modal::Seek(_)) => return self.seek_mouse(k, at),
+            Some(Modal::Replace(_)) => return self.replace_mouse(k, at),
+            Some(Modal::Renames(_)) => return self.renames_mouse(k, at),
             Some(Modal::Limit(_)) => return self.limit_mouse(k, at),
             Some(Modal::Holders(_) | Modal::Drive(_)) => return self.drive_mouse(k, at),
             Some(Modal::Task { .. }) => {

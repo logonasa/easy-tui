@@ -8,14 +8,15 @@ use anyhow::{bail, Context, Result};
 use crossterm::event::{MouseButton, MouseEventKind};
 use easy_tui_core::entry::human_size;
 use easy_tui_core::keymap::{Code, Key};
-use easy_tui_core::{arcfs, state, storage, tr, trf, versions};
+use easy_tui_core::save::save;
+use easy_tui_core::{arcfs, tr, trf, versions};
 use encoding_rs::Encoding;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::Frame;
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -456,50 +457,6 @@ impl Editor {
         self.top = self.top.clamp((r + 1).saturating_sub(h), r);
         self.left = self.left.clamp((x + 1).saturating_sub(w), x);
     }
-}
-
-/// Записывает правку. Файл остаётся тем же: права, владелец, метки и ссылки на него не меняются.
-/// Прежнее содержимое остаётся среди прошлых версий, `keep` — сколько их хранить.
-fn save(path: &Path, disk: &[u8], new: &[u8], force: bool, keep: usize) -> Result<bool> {
-    let now = fs::read(path);
-    if !force && now.as_deref().ok() != Some(disk) {
-        return Ok(false);
-    }
-    if let (Ok(old), Some(dir)) = (&now, versions::default_dir().filter(|_| keep > 0)) {
-        if old != new {
-            let at = fs::metadata(path).and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::now());
-            // сохранить правку важнее, чем прошлую версию
-            let _ = versions::keep(&dir, path, old, at, keep);
-        }
-    }
-    if storage::is_remote(path) {
-        fs::write(path, new)?;
-        return Ok(true);
-    }
-    // запасная копия на случай, если запись оборвётся на середине
-    let spare = state::file(&format!("edit-{}.bak", std::process::id()));
-    let spare = spare.filter(|p| state::write(p, new).is_ok());
-    let write = |b: &[u8]| -> std::io::Result<()> {
-        let mut f = OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
-        f.write_all(b)?;
-        f.set_len(b.len() as u64)?;
-        f.sync_all()
-    };
-    if let Err(e) = write(new) {
-        let back = now.as_deref().map_or(e.kind() == std::io::ErrorKind::PermissionDenied, |old| fs::read(path).is_ok_and(|x| x == old) || write(old).is_ok());
-        let e = anyhow::Error::from(e);
-        return Err(match spare.filter(|_| !back) {
-            Some(p) => e.context(trf!("запись оборвалась, ваш текст цел: {}", "writing was interrupted, your text is safe in {}", p.display())),
-            None => {
-                let _ = state::file(&format!("edit-{}.bak", std::process::id())).map(fs::remove_file);
-                e
-            }
-        });
-    }
-    if let Some(p) = spare {
-        let _ = fs::remove_file(p);
-    }
-    Ok(true)
 }
 
 /// Возвращает прошлую версию на место файла или, если `beside`, кладёт рядом и отдаёт путь.

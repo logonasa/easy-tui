@@ -871,6 +871,9 @@ fn modal(f: &mut Frame, a: &mut App, area: Rect) {
         Modal::Stores(x) => stores(f, a, area, x),
         Modal::Tool(x) => crate::tools_ui::draw(f, a, area, x),
         Modal::Convert(x) => crate::convert::draw(f, a, area, x),
+        Modal::Seek(x) => crate::seek::draw(f, a, area, x),
+        Modal::Replace(x) => crate::replace::draw(f, a, area, x),
+        Modal::Renames(x) => crate::renames::draw(f, a, area, x),
     }
     a.modal = Some(m);
 }

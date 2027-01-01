@@ -74,6 +74,10 @@ pub enum Msg {
     /// Поиск текста: строки очередного файла и завершение с замечанием.
     Found(u64, Found),
     FoundAll(u64, Option<String>),
+    Lines(u64, crate::search::Lines),
+    LinesEnd(u64, Option<String>),
+    Seek(u64, Option<Vec<easy_tui_core::query::Item>>),
+    Renames(u64, Option<(Vec<easy_tui_core::renamer::Item>, easy_tui_core::renamer::Taken)>),
     Near(u64, Near),
     /// Быстрая операция закончилась: текст ошибки или файл, на который встать.
     Did(Result<Option<PathBuf>, String>),
@@ -222,6 +226,9 @@ pub enum Modal {
     GoTo { edit: Edit, items: Vec<String>, sel: Option<usize>, gen: u64 },
     Find(Finder),
     Grep(Box<Grep>),
+    Replace(Box<crate::replace::Replace>),
+    Seek(Box<crate::seek::Seek>),
+    Renames(Box<crate::renames::Renames>),
     Text { title: String, text: String, scroll: usize },
     Exec { path: PathBuf, sel: usize },
     Drop { items: Vec<PathBuf>, dest: PathBuf, sel: usize, at: Position },
@@ -327,6 +334,7 @@ pub struct App {
     /// Найденная строка: файл, номер, прокручено ли к ней превью.
     pub reveal: Option<(PathBuf, Spot, bool)>,
     pub last_grep: String,
+    pub last_query: easy_tui_core::query::Query,
     pub docs: Arc<crate::docs::Cache>,
     pub page: (PathBuf, usize),
     preview_cancel: CancellationToken,
@@ -500,6 +508,7 @@ impl App {
             keep_line: None,
             reveal: None,
             last_grep: String::new(),
+            last_query: Default::default(),
             docs: Default::default(),
             page: (PathBuf::new(), 0),
             preview_cancel: CancellationToken::new(),
@@ -1037,6 +1046,10 @@ impl App {
             Msg::Found(g, f) => self.on_found(g, Some(f), None),
             Msg::FoundAll(g, note) => self.on_found(g, None, note),
             Msg::Near(g, n) => self.on_near(g, n),
+            Msg::Lines(g, f) => self.on_lines(g, Some(f), None),
+            Msg::LinesEnd(g, note) => self.on_lines(g, None, note),
+            Msg::Seek(g, v) => self.on_seek(g, v),
+            Msg::Renames(g, r) => self.on_renames(g, r),
             Msg::Matched(g, total, v) => {
                 if let Some(Modal::Find(f)) = &mut self.modal {
                     if f.gen == g {
@@ -1410,6 +1423,26 @@ impl App {
         true
     }
 
+    /// Кладёт файлы в буфер и говорит об этом.
+    pub fn take_to_clip(&mut self, v: Vec<PathBuf>, cut: bool) {
+        let n = v.len();
+        self.set_clip(v, cut);
+        // Ctrl+V в Windows нажимает терминал: он пришлёт этот текст обратно
+        if cfg!(windows) {
+            let s = self.clip.as_ref().map(|c| c.text.clone()).unwrap_or_default();
+            self.raw_out = crate::textsel::to_clipboard(&s).unwrap_or_default();
+        } else if sysclip::available() {
+            let gen = self.gen;
+            self.bg(move |tx| {
+                if let Some(f) = sysclip::read() {
+                    let _ = tx.send(Msg::Stamp(gen, f.stamp));
+                }
+            });
+        }
+        self.pm().sel.clear();
+        self.say(format!("{}: {n}", if cut { tr!("вырезано", "cut") } else { tr!("скопировано", "copied") }));
+    }
+
     fn set_clip(&mut self, items: Vec<PathBuf>, cut: bool) {
         if items.is_empty() {
             self.clip = None;
@@ -1560,22 +1593,7 @@ impl App {
             Action::Cut | Action::Copy => {
                 let v = self.panel().targets();
                 if !v.is_empty() {
-                    let n = v.len();
-                    self.set_clip(v, a == Action::Cut);
-                    // Ctrl+V в Windows нажимает терминал: он пришлёт этот текст обратно
-                    if cfg!(windows) {
-                        let s = self.clip.as_ref().map(|c| c.text.clone()).unwrap_or_default();
-                        self.raw_out = crate::textsel::to_clipboard(&s).unwrap_or_default();
-                    } else if sysclip::available() {
-                        let gen = self.gen;
-                        self.bg(move |tx| {
-                            if let Some(f) = sysclip::read() {
-                                let _ = tx.send(Msg::Stamp(gen, f.stamp));
-                            }
-                        });
-                    }
-                    self.pm().sel.clear();
-                    self.say(format!("{}: {n}", if a == Action::Cut { tr!("вырезано", "cut") } else { tr!("скопировано", "copied") }));
+                    self.take_to_clip(v, a == Action::Cut);
                 }
             }
             Action::PasteOver | Action::PasteNew => {
@@ -1608,21 +1626,7 @@ impl App {
                 if v.is_empty() {
                     return;
                 }
-                let remote = v.iter().any(|p| storage::is_remote(p));
-                if a == Action::Trash && !remote && !self.set.config.confirm_trash {
-                    self.pm().sel.clear();
-                    self.submit(Job::Trash(v));
-                    return;
-                }
-                let lines = v.iter().map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
-                let (title, yes) = if remote {
-                    (trf!("Удалить из хранилища, объектов: {} (корзины здесь нет)", "Delete from storage, items: {} (there is no trash here)", v.len()), Yes::Delete(v))
-                } else if a == Action::Delete {
-                    (trf!("Удалить навсегда, объектов: {}", "Delete permanently, items: {}", v.len()), Yes::Delete(v))
-                } else {
-                    (trf!("В корзину, объектов: {}", "Move to trash, items: {}", v.len()), Yes::Trash(v))
-                };
-                self.modal = Some(Modal::Confirm { title, lines, yes });
+                self.throw_away(v, a, false);
             }
             Action::Edit => self.open_editor(),
             Action::EmptyTrash => {} // обработано в act_in_trash
@@ -1649,6 +1653,9 @@ impl App {
             Action::Snapshot => self.open_snapshot(),
             Action::Tidy => self.open_tidy(false),
             Action::Convert => self.open_convert(),
+            Action::Replace => self.open_replace(""),
+            Action::Where => self.open_seek(),
+            Action::RenameMany => self.open_renames(),
             Action::CopyPath => {
                 let v: Vec<String> = self.panel().targets().iter().map(|p| p.display().to_string()).collect();
                 self.copy_text(&v.join("\n"), tr!("путь скопирован", "path copied"));
@@ -2058,6 +2065,16 @@ impl App {
                 p.find(false, true);
             }
             Some(Modal::Grep(_)) => self.start_grep(Duration::from_millis(150)),
+            Some(Modal::Renames(w)) => w.update(),
+            Some(Modal::Seek(_) | Modal::Replace(_)) => {
+                let mut m = self.modal.take();
+                match &mut m {
+                    Some(Modal::Seek(w)) => self.seek(w, Duration::ZERO),
+                    Some(Modal::Replace(w)) if w.field == 0 => self.look_for(w, Duration::ZERO),
+                    _ => {}
+                }
+                self.modal = m;
+            }
             Some(Modal::Find(f)) => {
                 f.stale = true;
                 f.sel = 0;
@@ -2108,6 +2125,9 @@ impl App {
             Modal::Holders(h) => Some(self.holders_key(h, k)),
             Modal::Drive(c) => Some(self.drive_key(c, k)),
             Modal::Convert(c) => Some(self.convert_key(c, k)),
+            Modal::Seek(w) => Some(self.seek_key(w, raw, k)),
+            Modal::Replace(w) => Some(self.replace_key(w, raw, k)),
+            Modal::Renames(w) => Some(self.renames_key(w, raw, k)),
             _ => None,
         };
         if let Some(keep) = rest {
@@ -2137,7 +2157,7 @@ impl App {
         let enter = k.code == Code::Enter;
         let mut changed = false;
         match &mut m {
-            Modal::Stores(_) | Modal::Tool(_) | Modal::Help(_) | Modal::Frequent(_) | Modal::Diff(_) | Modal::Versions(_) | Modal::Grep(_) | Modal::Task { .. } | Modal::Limit(_) | Modal::Holders(_) | Modal::Drive(_) | Modal::Convert(_) => {} // обработано выше
+            Modal::Stores(_) | Modal::Tool(_) | Modal::Help(_) | Modal::Frequent(_) | Modal::Diff(_) | Modal::Versions(_) | Modal::Grep(_) | Modal::Task { .. } | Modal::Limit(_) | Modal::Holders(_) | Modal::Drive(_) | Modal::Convert(_) | Modal::Seek(_) | Modal::Replace(_) | Modal::Renames(_) => {} // обработано выше
             Modal::Archive { path, sel } => {
                 let pick = match k.code {
                     Code::Up | Code::Char('k') => {
@@ -2408,6 +2428,9 @@ impl App {
             || self.preview_since.elapsed() < Duration::from_millis(400)
             || matches!(&self.modal, Some(Modal::Find(f)) if f.walking)
             || matches!(&self.modal, Some(Modal::Grep(g)) if g.busy)
+            || matches!(&self.modal, Some(Modal::Seek(w)) if w.busy)
+            || matches!(&self.modal, Some(Modal::Replace(w)) if w.busy)
+            || matches!(&self.modal, Some(Modal::Renames(w)) if w.busy)
             || matches!(&self.modal, Some(Modal::Tool(t)) if t.busy)
             || matches!(&self.modal, Some(Modal::Convert(c)) if c.busy)
             || matches!(&self.modal, Some(Modal::Diff(d)) if d.busy)
@@ -2501,6 +2524,13 @@ fn modal_edit(m: &mut Modal) -> Option<&mut Edit> {
         Modal::Extract { password, field: 2, .. } => Some(password),
         Modal::Find(f) => Some(&mut f.edit),
         Modal::Grep(g) => Some(&mut g.edit),
+        Modal::Seek(w) if w.field == 0 => Some(&mut w.name),
+        Modal::Replace(w) => match w.field {
+            0 => Some(&mut w.find),
+            1 => Some(&mut w.with),
+            _ => None,
+        },
+        Modal::Renames(w) => w.edits.get_mut(w.field),
         Modal::Stores(w) if w.busy.is_none() => w.form.get_mut(w.field),
         _ => None,
     }

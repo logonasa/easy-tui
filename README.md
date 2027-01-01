@@ -41,6 +41,24 @@ Previews, panels, background copying, search inside documents and cloud storage,
 <tr>
 <td width="50%" valign="top">
 
+<img src="docs/images/en/replace.webp" alt="Replace text in many files">
+
+**Replace text in many files**<br>
+`Ctrl+R` in the `g r` search shows every line as it is and as it will be. Skip what you don't need, and `u` brings it all back.
+
+</td>
+<td width="50%" valign="top">
+
+<img src="docs/images/en/find.webp" alt="Find files by kind, size and date">
+
+**Find files by kind, size and date**<br>
+`g w` finds, say, videos over 1 GB older than a year. Mark them and copy, move or delete them at once.
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
 <img src="docs/images/en/convert.webp" alt="Convert files">
 
 **Convert files**<br>
@@ -98,6 +116,7 @@ Go into a zip or 7z like into a folder and copy out a single file, without extra
 
 - **Previews** of code, Markdown, images, PDF, Office documents, archives, audio and video.
 - **Storage** opened as ordinary folders: S3 and MinIO, SMB, NFS, SFTP, FTP, WebDAV, Google Drive, OneDrive, Dropbox.
+- **Renaming by rules** (`R`): replace text, add numbers or the date a photo was taken. You see the new names first.
 - **Trash as a folder:** see where each file came from and put it back.
 - **Folder snapshots** (`i n`): find out later what appeared, changed or vanished.
 - **Drives:** used space, safe ejecting (`F2`), real speed and real capacity (`i t`), which program keeps a drive busy (`i w`).
@@ -178,7 +197,7 @@ To build the packages: `packaging/build-packages.sh` on Linux x86_64 (Linux, Win
 | `Space` | select files |
 | `Ctrl+c` `Ctrl+x` `Ctrl+v` | copy, cut, paste |
 | `d` `u` | move to trash, undo |
-| `f` `g r` | find a file by name, find text inside files |
+| `f` `g r` `g w` | find a file by name, text inside files, files by kind, size and date |
 | `e` | edit a file in the preview |
 | `t` | one more panel |
 | `i` | tools: tidy up, convert, compare, disk usage… |

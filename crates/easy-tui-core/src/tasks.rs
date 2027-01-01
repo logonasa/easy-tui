@@ -35,6 +35,8 @@ pub enum Job {
     /// Разложить: пары «файл, папка».
     Tidy(Vec<(PathBuf, PathBuf)>),
     Convert(Vec<PathBuf>, crate::convert::Options),
+    /// Заменить текст в файлах; второе — сколько прошлых версий хранить.
+    Replace(Vec<crate::replace::Patch>, usize),
     #[cfg(unix)]
     Perms(crate::perms::Change),
 }
@@ -46,6 +48,7 @@ pub enum Kind {
     Trash,
     Delete,
     Convert,
+    Replace,
     Compress,
     Extract,
     Undo,
@@ -347,6 +350,7 @@ impl Manager {
             #[cfg(unix)]
             Job::Perms(c) => (Kind::Perms, title(&c.items)),
             Job::Convert(v, _) => (Kind::Convert, title(v)),
+            Job::Replace(v, _) => (Kind::Replace, title(&v.iter().map(|p| p.path.clone()).collect::<Vec<_>>())),
             Job::Tidy(v) => (Kind::Move, title(&v.iter().map(|p| p.0.clone()).collect::<Vec<_>>())),
             Job::Sync(v) => (Kind::Copy, title(&v.iter().map(|p| p.0.clone()).collect::<Vec<_>>())),
         };
@@ -470,6 +474,7 @@ fn run(job: Job, task: &Task, o: &Options) -> Result<Vec<PathBuf>> {
         Job::Sync(v) => fsops::copy_pairs(&v, &ctx),
         Job::Tidy(v) => fsops::put_into(&v, &ctx),
         Job::Convert(v, o) => crate::convert::run(&v, &o, &ctx),
+        Job::Replace(v, keep) => crate::replace::run(&v, keep, &ctx),
         #[cfg(unix)]
         Job::Perms(c) => crate::perms::run(&c, &ctx),
     }

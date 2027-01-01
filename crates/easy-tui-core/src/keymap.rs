@@ -203,6 +203,7 @@ actions! {
         PasteNew "paste_rename" ["p"] "Вставить без замены (суффикс _1)";
         Create "create" ["a"] "Создать файл или каталог (имя/)";
         Rename "rename" ["r"] "Переименовать; несколько — в редакторе";
+        RenameMany "rename_many" ["R"] "Переименовать по правилам";
         Trash "trash" ["d"] "В корзину";
         Delete "delete" ["D"] "Удалить навсегда";
         Undo "undo" ["u"] "Отменить последнее действие";
@@ -226,6 +227,8 @@ actions! {
         SearchNext "search_next" ["n"] "Следующее совпадение";
         SearchPrev "search_prev" ["N"] "Предыдущее совпадение";
         ContentSearch "content_search" ["g r"] "Найти текст внутри файлов";
+        Replace "replace_text" ["g R"] "Заменить текст в файлах";
+        Where "find_by" ["g w"] "Найти файлы по виду, размеру и дате";
         SortMtime "sort_mtime" ["s s"] "Сортировка: время изменения";
         SortCtime "sort_ctime" ["s c"] "Сортировка: время создания";
         SortSize "sort_size" ["s z"] "Сортировка: размер";
@@ -310,6 +313,9 @@ fn aliases(a: Action) -> &'static str {
         Fzf => "искать найти файл имя search name",
         Filter => "отобрать grep",
         Search => "искать найти find",
+        Replace => "замена поменять изменить регулярные sed find and replace regex change",
+        Where => "фильтр условия большие файлы недавние видео фото фильм тип large recent type filter video photos",
+        RenameMany => "массово пакетно шаблон нумерация номер mv bulk batch pattern number",
         ContentSearch => "искать grep содержимое слово content text",
         SortMtime => "дата новые порядок date newest order",
         SortCtime => "дата порядок date order",

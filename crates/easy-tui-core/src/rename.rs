@@ -2,13 +2,13 @@
 use crate::trf;
 use crate::naming::unique_path;
 use anyhow::{bail, Context, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 pub fn valid_name(n: &str) -> bool {
-    !n.is_empty() && n != "." && n != ".." && !n.contains(['/', '\0']) && !(cfg!(windows) && n.contains('\\'))
+    !n.is_empty() && n != "." && n != ".." && !n.contains(['/', '\0']) && !(cfg!(windows) && n.contains(['\\', '<', '>', ':', '"', '|', '?', '*']))
 }
 
 /// Переименование одного файла без перезаписи чужого.
@@ -32,6 +32,10 @@ pub fn bulk_rename(from: &[PathBuf], names: &[String]) -> Result<usize> {
         bail!("{}", trf!("строк {}, а файлов {} — ничего не переименовано", "{} lines for {} files, nothing was renamed", names.len(), from.len()));
     }
     let sources: HashSet<&Path> = from.iter().map(|p| p.as_path()).collect();
+    let low = |p: &Path| p.to_string_lossy().to_lowercase();
+    let by_low: HashMap<String, &PathBuf> = from.iter().map(|p| (low(p), p)).collect();
+    // смена регистра там, где он не различается: «занятое» имя принадлежит самому файлу
+    let own = |to: &Path| by_low.get(&low(to)).is_some_and(|f| matches!((fs::canonicalize(f), fs::canonicalize(to)), (Ok(a), Ok(b)) if a == b));
     let mut targets = HashSet::new();
     let mut plan = Vec::new();
     for (f, n) in from.iter().zip(names) {
@@ -43,7 +47,7 @@ pub fn bulk_rename(from: &[PathBuf], names: &[String]) -> Result<usize> {
             bail!("{}", trf!("имя «{n}» указано дважды", "name “{n}” is used twice"));
         }
         if *f != to {
-            if fs::symlink_metadata(&to).is_ok() && !sources.contains(to.as_path()) {
+            if fs::symlink_metadata(&to).is_ok() && !sources.contains(to.as_path()) && !own(&to) {
                 bail!("{}", trf!("«{n}» уже существует", "“{n}” already exists"));
             }
             plan.push((f.clone(), to));
@@ -67,7 +71,12 @@ pub fn bulk_rename(from: &[PathBuf], names: &[String]) -> Result<usize> {
         temps.push((tmp, to));
     }
     for (tmp, to) in &temps {
-        if let Err(e) = fs::rename(tmp, to) {
+        // к этому времени все прежние имена свободны: занято может быть только чужим
+        let free = match fs::symlink_metadata(to) {
+            Ok(_) => Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
+            Err(_) => Ok(()),
+        };
+        if let Err(e) = free.and_then(|_| fs::rename(tmp, to)) {
             rollback(&moved);
             bail!("«{}»: {e}", to.display());
         }

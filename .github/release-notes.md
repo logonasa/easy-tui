@@ -1,13 +1,11 @@
 A terminal file manager with previews, panels and background operations. English and Russian interface.
 
-## What's new in 0.11.0
+## What's new in 0.12.0
 
-- **Music.** `Enter` on a song plays it right here, then the rest of the folder, while you go on working with files. The bar at the bottom shows the song, the time and what comes next.
-- **Player controls.** `v` pauses from any window, `<` and `>` switch songs, `M` goes to the player for seeking, volume and repeat. The mouse works too: click the line or the buttons, turn the wheel for volume.
-- **Tidy up (`i o`) sorts by format.** `Documents/PDF`, `Music/FLAC`, `Photos/JPG/2026-12`. Scripts and data files (JSON, YAML, XML) get folders of their own, archives stay together. Press it inside an already sorted folder to split it by format.
-- **Your rules are safe.** The new rules replace `tidy.toml` only if you have not changed it. `{ext}` in a folder name stands for the format.
-
-Over SSH the music plays on the computer easy-tui runs on. To open songs in your usual player instead, set `play_music = false` in `config.toml`.
+- **Replace text in many files.** In the `g r` search press `Ctrl+R` (or `g R` right away): every line is shown as it is and as it will be. Skip any with `Space`. Nothing changes until you press `Enter`.
+- **Find files by kind, size and date (`g w`).** For example, videos over 1 GB not changed for more than a year. Mark what you found and copy, move or delete it at once.
+- **Rename by rules (`R`).** Replace a part of the name, add numbers or the date a photo was taken. You see the new names first, and existing files are never overwritten.
+- **Everything can be undone.** `u` brings back both the old text and the old names.
 
 ## Downloads
 
@@ -44,14 +42,12 @@ To start: `easy-tui`. To update: download the new file and repeat the first comm
 
 ---
 
-## Что нового в 0.11.0
+## Что нового в 0.12.0
 
-- **Музыка.** `Enter` на песне включает её прямо здесь, за ней играют остальные песни папки, а вы продолжаете работать с файлами. Полоска внизу показывает песню, время и что будет дальше.
-- **Управление.** `v` ставит на паузу из любого окна, `<` и `>` переключают песни, `M` переходит к плееру: перемотка, громкость, повтор. Работает и мышь: щелчок по линии и кнопкам, колесо меняет громкость.
-- **Порядок в папке (`i o`) теперь и по форматам.** `Документы/PDF`, `Музыка/FLAC`, `Фото/JPG/2026-12`. У скриптов и данных (JSON, YAML, XML) свои папки, архивы лежат вместе. Нажмите внутри уже разложенной папки, и она поделится по форматам.
-- **Ваши правила в сохранности.** Новые правила заменяют `tidy.toml`, только если вы его не меняли. `{ext}` в имени папки означает формат.
-
-По SSH музыка играет на том компьютере, где запущен easy-tui. Чтобы песни открывал привычный плеер, поставьте `play_music = false` в `config.toml`.
+- **Замена текста во многих файлах.** В поиске `g r` нажмите `Ctrl+R` (или сразу `g R`): каждая строка показана как есть и какой станет. Лишнее снимается через `Space`, а до `Enter` ничего не меняется.
+- **Поиск по виду, размеру и дате (`g w`).** Например, видео больше 1 ГБ, которые не менялись больше года. Найденное можно отметить и сразу скопировать, перенести или удалить.
+- **Переименование по правилам (`R`).** Заменить часть имени, пронумеровать, добавить дату съёмки. Новые имена видны заранее, занятые не перезаписываются.
+- **Всё можно вернуть.** `u` отменяет и замену текста, и переименование.
 
 ### Установка на Arch Linux, Manjaro, EndeavourOS
 

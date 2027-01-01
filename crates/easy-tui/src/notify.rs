@@ -31,6 +31,7 @@ pub fn about(t: &Task, uploading: bool) -> Option<Notice> {
             Kind::Delete => tr!("удалено", "deleted"),
             Kind::Compress => tr!("архив готов", "archive ready"),
             Kind::Convert => tr!("преобразовано", "converted"),
+            Kind::Replace => tr!("текст заменён", "text replaced"),
             Kind::Extract => tr!("распаковано", "extracted"),
             Kind::Undo => tr!("действие отменено", "undone"),
             Kind::Test => tr!("накопитель исправен", "the drive is fine"),

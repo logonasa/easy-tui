@@ -108,14 +108,14 @@ impl Rule {
 }
 
 /// Дата съёмки из самого снимка.
-fn taken(p: &Path) -> Option<(i32, u32)> {
+pub(crate) fn taken(p: &Path) -> Option<NaiveDate> {
     let mut f = BufReader::new(fs::File::open(p).ok()?);
     let e = exif::Reader::new().read_from_container(&mut f).ok()?;
     let v = [exif::Tag::DateTimeOriginal, exif::Tag::DateTime].iter().find_map(|t| e.get_field(*t, exif::In::PRIMARY))?;
     let exif::Value::Ascii(a) = &v.value else { return None };
     let d = exif::DateTime::from_ascii(a.first()?).ok()?;
     // у камеры без настроенных часов дата бессмысленная
-    ((1990..=Local::now().year() + 1).contains(&(d.year as i32)) && (1..=12).contains(&d.month)).then_some((d.year as i32, d.month as u32))
+    (1990..=Local::now().year() + 1).contains(&(d.year as i32)).then(|| NaiveDate::from_ymd_opt(d.year as i32, d.month as u32, d.day.max(1) as u32)).flatten()
 }
 
 /// Имя папки для формата: у одного формата бывает несколько расширений.
@@ -182,7 +182,7 @@ pub fn plan(dir: &Path, r: &Rules, today: NaiveDate, fresh: bool, cancel: &Cance
             continue;
         }
         let rule = &r.rules[i].folder;
-        let when = || taken(&path).or(changed.map(|d| (d.year(), d.month()))).unwrap_or((today.year(), today.month()));
+        let when = || taken(&path).or(changed).map_or((today.year(), today.month()), |d| (d.year(), d.month()));
         let (y, mo) = if rule.contains("{year}") || rule.contains("{month}") { when() } else { (0, 0) };
         let fill = |s: &str| s.replace("{ext}", &format(&ext)).replace("{year}", &format!("{y:04}")).replace("{month}", &format!("{mo:02}"));
         let folder = match rule.strip_prefix("~/") {

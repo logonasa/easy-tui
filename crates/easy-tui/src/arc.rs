@@ -15,7 +15,7 @@ fn allowed(a: Action) -> bool {
     use Action::*;
     !matches!(
         a,
-        Cut | PasteOver | PasteNew | Create | Rename | Trash | Delete | Compress | Fzf | ContentSearch | DiskUsage | Checksums | SyncPanels | Duplicates | Permissions | WhoHolds | DriveTest | Versions | Snapshot | Tidy | Convert | Pin
+        Cut | PasteOver | PasteNew | Create | Rename | Trash | Delete | Compress | Fzf | ContentSearch | Replace | Where | RenameMany | DiskUsage | Checksums | SyncPanels | Duplicates | Permissions | WhoHolds | DriveTest | Versions | Snapshot | Tidy | Convert | Pin
     )
 }
 

@@ -16,6 +16,8 @@ pub enum Step {
     Renamed(Vec<(PathBuf, PathBuf)>),
     /// `at` — место в корзине, если система его сообщила; `since` — секунды Unix до удаления.
     Trashed { was: PathBuf, at: Option<PathBuf>, since: i64 },
+    /// Правки, которые вернут прежний текст.
+    Edited(crate::replace::Patch),
     #[cfg(unix)]
     Perms(Vec<crate::perms::Old>),
 }
@@ -33,6 +35,7 @@ impl Step {
             Step::Renamed(v) => v.iter().map(|(now, was)| trf!("вернуть имя: {} → {}", "rename back: {} → {}", name(now), name(was))).collect(),
             Step::Made(p) => vec![trf!("убрать пустую папку: {}", "remove the empty folder: {}", name(p))],
             Step::Trashed { was, .. } => vec![trf!("вернуть из корзины: {} → {}", "restore from trash: {} → {}", name(was), place(was))],
+            Step::Edited(p) => vec![crate::replace::about(p)],
             #[cfg(unix)]
             Step::Perms(v) => v.iter().map(|o| trf!("вернуть права {:o}: {}", "restore mode {:o}: {}", o.mode, name(&o.path))).collect(),
         }
@@ -110,6 +113,7 @@ fn step(s: &Step, ctx: &Ctx) -> Result<Vec<PathBuf>> {
             restore(was, at.as_deref(), *since)?;
             Ok(vec![was.clone()])
         }
+        Step::Edited(p) => crate::replace::apply(p, 0).map(|_| vec![p.path.clone()]),
         #[cfg(unix)]
         Step::Perms(v) => crate::perms::restore(v),
     }
@@ -247,6 +251,7 @@ pub(crate) fn trash_log<T>(f: impl FnOnce(&mut Vec<(PathBuf, PathBuf, i64)>) -> 
 pub fn title(steps: &[Step]) -> &'static str {
     match steps.first() {
         Some(Step::Renamed(_)) => tr!("Отменить переименование", "Undo rename"),
+        Some(Step::Edited(_)) => crate::replace::title(),
         #[cfg(unix)]
         Some(Step::Perms(_)) => tr!("Вернуть прежние права", "Restore permissions"),
         Some(Step::Trashed { .. }) => tr!("Вернуть из корзины", "Restore from trash"),

@@ -81,6 +81,7 @@ impl Icons {
             Kind::Delete => self.pick("\u{f00d}", "✖", "rm"),
             Kind::Compress => self.pick("\u{f410}", "▤", "7z"),
             Kind::Convert => self.pick("\u{f1c8}", "▶", "av"),
+            Kind::Replace => self.pick("\u{f044}", "✎", "ed"),
             Kind::Undo => self.pick("\u{f0e2}", "↶", "<-"),
             Kind::Restore => self.pick("\u{f0e2}", "↶", "<-"),
             Kind::Test => self.pick("\u{f0a0}", "◉", "ok"),

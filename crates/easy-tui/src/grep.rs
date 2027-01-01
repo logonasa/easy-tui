@@ -206,6 +206,10 @@ impl App {
             Code::PageUp => g.by(-10),
             Code::Tab => g.file(k.shift),
             Code::Enter => return !self.go_to_hit(g),
+            Code::Char('r') if k.ctrl => {
+                self.open_replace(&g.edit.get());
+                return false;
+            }
             _ => {
                 g.edit.key(raw);
             }
@@ -277,7 +281,7 @@ pub fn draw(f: &mut Frame, a: &App, area: Rect, x: &mut Grep) {
         (_, true) => trf!("{found} · ищу {}", "{found} · searching {}", SPIN[a.anim % 8]),
         _ if x.found.is_empty() => found,
         _ if area.width < WIDE => found,
-        _ => trf!("{found} · ↑↓, Tab — другой файл, Enter — перейти", "{found} · ↑↓, Tab for the next file, Enter to go there"),
+        _ => trf!("{found} · Enter — перейти, Tab — другой файл, Ctrl+R — заменить", "{found} · Enter to go there, Tab for the next file, Ctrl+R to replace"),
     };
     let dir = short_path(&x.base.display().to_string(), (w as usize).min(area.width as usize) / 2);
     let r = popup(f, area, w, area.height * 3 / 4, &trf!("Поиск текста в файлах из {dir}", "Search inside files in {dir}"), &bottom, p);

@@ -6,8 +6,8 @@ use easy_tui_core::{proc, storage, CancellationToken};
 use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{sinks::Bytes, BinaryDetection, SearcherBuilder};
-use ignore::{WalkBuilder, WalkState};
-use std::io::{BufRead, BufReader};
+use ignore::{WalkBuilder, WalkParallel, WalkState};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -92,6 +92,144 @@ struct Search<'a> {
     found: &'a (dyn Fn(Found) + Sync),
 }
 
+/// Запрос и замечание о нём; `Err` — искать такое нельзя.
+pub fn matcher(q: &str) -> Result<(RegexMatcher, Option<String>), String> {
+    let mut b = RegexMatcherBuilder::new();
+    b.case_smart(true).line_terminator(Some(b'\n'));
+    let mut note = None;
+    // «f(x» — неполное выражение, но искать его текст всё равно можно
+    let m = b.build(q).or_else(|_| {
+        note = Some(tr!("это не регулярное выражение, ищу текст как есть", "not a valid regular expression, searching for the text as is").to_string());
+        b.fixed_strings(true).build(q)
+    });
+    m.map(|m| (m, note)).map_err(|e| clean(&e.to_string()))
+}
+
+/// Все файлы папки, кроме `.git`; `git` — без исключённых из него.
+fn walker(base: &Path, git: bool, threads: usize) -> WalkParallel {
+    WalkBuilder::new(base)
+        .hidden(false)
+        .ignore(git)
+        .git_ignore(git)
+        .git_global(git)
+        .git_exclude(git)
+        .parents(git)
+        .filter_entry(|e| e.depth() == 0 || e.file_name() != ".git")
+        .threads(threads)
+        .build_parallel()
+}
+
+fn threads() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 4)
+}
+
+/// Строка файла целиком, без перевода строки, и сколько раз в ней найденное.
+#[derive(Debug, PartialEq)]
+pub struct Whole {
+    pub line: usize,
+    pub text: Vec<u8>,
+    pub count: usize,
+}
+
+/// Строки одного файла, в которых есть что менять.
+#[derive(Debug, PartialEq)]
+pub struct Lines {
+    pub path: String,
+    pub utf8: bool,
+    pub lines: Vec<Whole>,
+}
+
+/// Файлы больше не правим: они читаются в память целиком.
+const LARGE: u64 = 20 << 20;
+/// Сколько текста всех строк вместе держим в памяти.
+const TEXT: usize = 32 << 20;
+
+/// Ищет строки для замены. Документы, двоичные и очень большие файлы пропускает.
+pub fn lines(base: &Path, m: &RegexMatcher, cancel: &CancellationToken, found: &(dyn Fn(Lines) + Sync)) -> Option<String> {
+    let (n, size, large, wide) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+    let full = || n.load(Relaxed) >= MAX_HITS || size.load(Relaxed) >= TEXT;
+    let one = |p: &Path| {
+        let ext = p.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+        if docs::is_document(&ext) {
+            return;
+        }
+        if p.metadata().is_ok_and(|m| m.len() > LARGE) {
+            // о видео и архивах говорить незачем: текста в них и нет
+            let mut head = [0; 4096];
+            let n = std::fs::File::open(p).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
+            if n > 0 && !head[..n].contains(&0) {
+                large.fetch_add(1, Relaxed);
+            }
+            return;
+        }
+        let Ok(b) = std::fs::read(p) else { return };
+        if b.starts_with(&[0xff, 0xfe]) || b.starts_with(&[0xfe, 0xff]) {
+            wide.fetch_add(1, Relaxed);
+            return;
+        }
+        if b.contains(&0) || !m.is_match(&b).unwrap_or(false) {
+            return;
+        }
+        let mut v = vec![];
+        for (i, l) in b.split(|c| *c == b'\n').enumerate() {
+            // «\r» — часть перевода строки, а не текста
+            let l = l.strip_suffix(b"\r").unwrap_or(l);
+            let mut count = 0;
+            let _ = m.find_iter(l, |x| {
+                count += usize::from(!x.is_empty());
+                true
+            });
+            if count > 0 {
+                v.push(Whole { line: i + 1, text: l.to_vec(), count });
+                n.fetch_add(1, Relaxed);
+                size.fetch_add(l.len(), Relaxed);
+            }
+            if full() || cancel.is_cancelled() {
+                break;
+            }
+        }
+        if !v.is_empty() && !cancel.is_cancelled() {
+            let path = p.strip_prefix(base).unwrap_or(p).to_string_lossy().into_owned();
+            found(Lines { path, utf8: std::str::from_utf8(&b).is_ok(), lines: v });
+        }
+    };
+    let pass = |git: bool| {
+        walker(base, git, threads()).run(|| {
+            Box::new(|e| {
+                if cancel.is_cancelled() || full() {
+                    return WalkState::Quit;
+                }
+                if let Some(e) = e.ok().filter(|e| e.file_type().is_some_and(|t| t.is_file())) {
+                    one(e.path());
+                }
+                WalkState::Continue
+            })
+        })
+    };
+    pass(true);
+    let mut v = vec![];
+    if n.load(Relaxed) == 0 && !cancel.is_cancelled() {
+        large.store(0, Relaxed);
+        wide.store(0, Relaxed);
+        pass(false);
+        if n.load(Relaxed) > 0 {
+            v.push(tr!("найдено только в файлах из .gitignore", "found only in files listed in .gitignore").to_string());
+        }
+    }
+    if full() {
+        v.push(trf!("показаны первые {} строк, остальные не изменятся", "showing the first {} lines, the rest will not change", n.load(Relaxed)));
+    }
+    match large.load(Relaxed) {
+        0 => {}
+        n => v.push(trf!("больше 20 МБ, не смотрю: {n}", "over 20 MB, skipped: {n}")),
+    }
+    match wide.load(Relaxed) {
+        0 => {}
+        n => v.push(trf!("в UTF-16, не меняю: {n}", "UTF-16, not changed: {n}")),
+    }
+    (!v.is_empty()).then(|| v.join(" · "))
+}
+
 /// Ищет, пока не закончит или не отменят; найденное в каждом файле отдаёт в `found` сразу.
 /// Возвращает замечание для пользователя.
 pub fn run(
@@ -102,16 +240,9 @@ pub fn run(
     cache: &docs::Cache,
     found: &(dyn Fn(Found) + Sync),
 ) -> Option<String> {
-    let mut b = RegexMatcherBuilder::new();
-    b.case_smart(true).line_terminator(Some(b'\n'));
-    let mut note = None;
-    // «f(x» — неполное выражение, но искать его текст всё равно можно
-    let m = match b.build(q).or_else(|_| {
-        note = Some(tr!("это не регулярное выражение, ищу текст как есть", "not a valid regular expression, searching for the text as is").to_string());
-        b.fixed_strings(true).build(q)
-    }) {
-        Ok(m) => m,
-        Err(e) => return Some(clean(&e.to_string())),
+    let (m, mut note) = match matcher(q) {
+        Ok(x) => x,
+        Err(e) => return Some(e),
     };
     let mut s = Search { base, m, cancel, files, n: AtomicUsize::new(0), cache, skipped: Skipped::default(), found };
     s.pass(true);
@@ -138,20 +269,10 @@ impl Search<'_> {
     }
 
     fn pass(&self, git: bool) {
-        let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 4);
+        let threads = threads();
         // документы читаются долго, поэтому после обычных файлов
         let later = Mutex::new(Vec::new());
-        WalkBuilder::new(self.base)
-            .hidden(false)
-            .ignore(git)
-            .git_ignore(git)
-            .git_global(git)
-            .git_exclude(git)
-            .parents(git)
-            .filter_entry(|e| e.depth() == 0 || e.file_name() != ".git")
-            .threads(threads)
-            .build_parallel()
-            .run(|| {
+        walker(self.base, git, threads).run(|| {
                 let mut s = SearcherBuilder::new().line_number(true).binary_detection(BinaryDetection::quit(0)).build();
                 let later = &later;
                 Box::new(move |e| {
@@ -296,6 +417,37 @@ mod tests {
     }
     fn row(p: &str, n: usize, t: &str) -> (String, usize, String) {
         (p.replace('/', std::path::MAIN_SEPARATOR_STR), n, t.to_string())
+    }
+
+    #[test]
+    fn whole_lines_for_replacing() {
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir_all(d.path().join(".git")).unwrap();
+        fs::write(d.path().join(".gitignore"), "skip.txt\n").unwrap();
+        for (f, t) in [
+            ("a.txt", b"\told one old\r\nnothing\r\nOLD".to_vec()),
+            ("skip.txt", b"old".to_vec()),
+            ("cp1251.txt", b"\xcf\xf0 old".to_vec()),
+            ("x.bin", b"old\0".to_vec()),
+            ("doc.docx", b"old".to_vec()),
+            ("wide.txt", b"\xff\xfeo\0l\0d\0".to_vec()),
+        ] {
+            fs::write(d.path().join(f), t).unwrap();
+        }
+        let (m, _) = matcher("old").unwrap();
+        let v = Mutex::new(vec![]);
+        let note = lines(d.path(), &m, &CancellationToken::new(), &|l| v.lock().unwrap().push(l));
+        let mut v = v.into_inner().unwrap();
+        v.sort_by(|a, b| a.path.cmp(&b.path));
+        let line = |line, text: &[u8], count| Whole { line, text: text.to_vec(), count };
+        assert_eq!(
+            v,
+            [
+                Lines { path: "a.txt".into(), utf8: true, lines: vec![line(1, b"\told one old", 2), line(3, b"OLD", 1)] },
+                Lines { path: "cp1251.txt".into(), utf8: false, lines: vec![line(1, b"\xcf\xf0 old", 1)] },
+            ]
+        );
+        assert_eq!(note.as_deref(), Some("UTF-16, not changed: 1"));
     }
 
     #[test]

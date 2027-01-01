@@ -109,6 +109,33 @@ Go into a zip or 7z like into a folder and copy out a single file, without extra
 
 ## Installation
 
+Linux, macOS, FreeBSD:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/logonasa/easy-tui/main/install.sh | sh
+```
+
+Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/logonasa/easy-tui/main/install.ps1 | iex
+```
+
+The script picks the package for your system, verifies its checksum and installs the tools too. Run it again to update. No curl (Alpine)? `wget -qO- https://raw.githubusercontent.com/logonasa/easy-tui/main/install.sh | sh`. On servers you can skip the tools: `… | sh -s -- --no-tools`.
+
+### Many computers at once
+
+Put the hosts into a file, one per line (`root@10.0.0.5` or a name from `~/.ssh/config`), and run this from any computer with SSH keys to them:
+
+```sh
+wget https://raw.githubusercontent.com/logonasa/easy-tui/main/install.sh
+sh install.sh --hosts hosts.txt --no-tools
+```
+
+Linux, macOS, FreeBSD and Windows hosts can be mixed. At the end you see which ones failed and why. Running it again skips the hosts that are already up to date.
+
+### By hand
+
 Packages are on the [releases page](https://github.com/logonasa/easy-tui/releases). `x86_64` and `amd64` mean Intel/AMD, `aarch64` and `arm64` mean ARM.
 
 | System | File | How to install |

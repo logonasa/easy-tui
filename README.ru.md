@@ -109,6 +109,33 @@
 
 ## Установка
 
+Linux, macOS, FreeBSD:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/logonasa/easy-tui/main/install.sh | sh
+```
+
+Windows, в PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/logonasa/easy-tui/main/install.ps1 | iex
+```
+
+Скрипт сам выберет пакет для вашей системы, проверит контрольную сумму и поставит утилиты. Чтобы обновиться, запустите его ещё раз. Если нет curl (Alpine): `wget -qO- https://raw.githubusercontent.com/logonasa/easy-tui/main/install.sh | sh`. На серверах можно обойтись без утилит: `… | sh -s -- --no-tools`.
+
+### Сразу на много компьютеров
+
+Запишите хосты в файл, по одному в строке (`root@10.0.0.5` или имя из `~/.ssh/config`), и запустите с любого компьютера, у которого есть к ним ключи SSH:
+
+```sh
+wget https://raw.githubusercontent.com/logonasa/easy-tui/main/install.sh
+sh install.sh --hosts hosts.txt --no-tools
+```
+
+Хосты с Linux, macOS, FreeBSD и Windows можно смешивать. В конце видно, где не получилось и почему. При повторном запуске хосты с последней версией пропускаются.
+
+### Вручную
+
 Пакеты лежат в [релизах](https://github.com/logonasa/easy-tui/releases). Процессор: `x86_64` и `amd64` — Intel/AMD, `aarch64` и `arm64` — ARM.
 
 | Система | Файл | Установка |

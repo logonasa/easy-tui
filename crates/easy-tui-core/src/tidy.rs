@@ -259,7 +259,9 @@ mod tests {
         let c = CancellationToken::new();
         let today = Local::now().date_naive();
         let p = plan(&d, &r, today, false, &c).unwrap();
-        assert_eq!((p.groups.len(), p.fresh, p.unfinished, p.other), (0, 4, 3, 1), "сегодняшние не трогаем: {p:?}");
+        // macOS вместе с датой изменения сдвигает в прошлое и дату создания: там b.PNG уже не сегодняшний
+        let old = usize::from(cfg!(target_os = "macos"));
+        assert_eq!((p.groups.len(), p.fresh, p.unfinished, p.other), (old, 4 - old, 3, 1), "сегодняшние не трогаем: {p:?}");
         let tomorrow = plan(&d, &r, today + chrono::Days::new(1), false, &c).unwrap();
         let p = plan(&d, &r, today, true, &c).unwrap();
         assert_eq!(p, tomorrow);

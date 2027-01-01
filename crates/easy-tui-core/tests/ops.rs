@@ -546,6 +546,7 @@ fn copy_continues_after_restart() {
     }
 }
 
+#[cfg(unix)] // Windows не даёт переименовать папку, в которой открыт файл
 #[test]
 fn vanished_drive_interrupts_and_torn_file_is_fixed() {
     let (d, j) = (dirs(), tempfile::tempdir().unwrap());

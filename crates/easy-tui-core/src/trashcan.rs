@@ -182,7 +182,7 @@ fn list(ask: bool) -> Result<Vec<Item>> {
 }
 
 /// Прежний путь по записи Finder: она отсчитывается от корня тома. Папки, которой больше нет, не выдумываем.
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(all(test, unix), target_os = "macos"))]
 fn original(trash: &Path, o: &crate::dsstore::Origin) -> Option<PathBuf> {
     let volume = match trash.parent()? {
         p if p.ends_with(".Trashes") => p.parent()?,
@@ -312,7 +312,8 @@ pub fn purge(items: &[PathBuf], ctx: &Ctx) -> Result<()> {
     fsops::finish(errs)
 }
 
-#[cfg(test)]
+// записи Finder бывают только на macOS, но пути в них можно проверить и в Linux
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::dsstore::Origin;
@@ -328,12 +329,9 @@ mod tests {
         assert_eq!(original(&usb, &o("Gone/", "x")), None);
         assert_eq!(original(&usb, &o("Docs/../..", "x")), None);
         assert_eq!(original(&usb, &o("Docs", "../x")), None);
-        #[cfg(unix)]
-        {
-            let abs = v.join("Docs").display().to_string();
-            for dir in [abs.clone(), abs.trim_start_matches('/').into(), format!("System/Volumes/Data{abs}/")] {
-                assert_eq!(original(Path::new("/Users/me/.Trash"), &o(&dir, "x")), Some(v.join("Docs/x")));
-            }
+        let abs = v.join("Docs").display().to_string();
+        for dir in [abs.clone(), abs.trim_start_matches('/').into(), format!("System/Volumes/Data{abs}/")] {
+            assert_eq!(original(Path::new("/Users/me/.Trash"), &o(&dir, "x")), Some(v.join("Docs/x")));
         }
     }
 }

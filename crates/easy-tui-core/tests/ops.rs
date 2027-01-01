@@ -412,8 +412,37 @@ fn limits_speed_and_cancels_on_pause() {
 
 #[test]
 fn pauses_archiving() {
-    let (d, mut m) = (dirs(), manager());
-    let Some(_) = archive::find_7z("") else { return };
+    if archive::find_7z("").is_some() {
+        pauses_with(manager());
+    }
+}
+
+/// 7z из p7zip на macOS и в Linux бывает скриптом, который запускает настоящий архиватор.
+#[cfg(unix)]
+#[test]
+fn pauses_archiver_behind_a_script() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(z) = archive::find_7z("") else { return };
+    let d = tempfile::tempdir().unwrap();
+    let f = d.path().join("7z");
+    fs::write(&f, format!("#!/bin/sh\n\"{}\" \"$@\"\nexit $?\n", z.display())).unwrap();
+    fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+    let new = || Manager::new(Options { workers: 2, verify_content: false, seven_zip: Some(f.clone()), copies: None }, |_| {});
+    pauses_with(new());
+    // отмена останавливает и того, кого запустил скрипт
+    let (d, mut m) = (dirs(), new());
+    fs::write(d.1.join("f"), noise(24_000_000, 3)).unwrap();
+    let c = Compress { names: vec!["f".into()], dir: d.1.clone(), out_name: "a.7z".into(), format: "7z".into(), level: 9, password: None };
+    let t = m.submit(Job::Compress(c));
+    nap(300);
+    m.cancel(&t);
+    assert_eq!(wait(&t), Status::Cancelled);
+    nap(500);
+    assert_eq!(ls(&d.1), ["f"], "недописанный архив не должен появиться снова");
+}
+
+fn pauses_with(mut m: Manager) {
+    let d = dirs();
     // несжимаемые данные, чтобы 7z было чем заняться
     let mut x = 88172645463325252u64;
     let data: Vec<u8> = (0..24_000_000).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect();
@@ -473,6 +502,9 @@ fn copy_continues_after_restart() {
         let shm = Path::new("/dev/shm");
         let other = tempfile::tempdir_in(if cut && shm.is_dir() { shm } else { d.0.path() }).unwrap();
         let src = trip(other.path());
+        if cut && easy_tui_core::fsops::same_device(&src, &d.2) {
+            continue; // здесь один диск: перенос мгновенный, прерывать нечего
+        }
         let keep = tempfile::tempdir().unwrap();
         let keep = trip(keep.path());
         fs::create_dir(d.2.join("trip")).unwrap();

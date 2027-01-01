@@ -113,13 +113,42 @@ fn pump(mut r: impl Read, ctx: &Ctx) -> String {
     String::from_utf8_lossy(&text).into_owned()
 }
 
-/// Замораживает процесс на время паузы или пускает дальше. Процесс ещё не дождались, его номер занят им.
+/// Запуск отдельной группой: `7z` бывает скриптом, и пауза с отменой должны дойти до самого архиватора.
+pub(crate) trait Launch {
+    fn launch(&mut self) -> std::io::Result<Child>;
+}
+impl Launch for Command {
+    fn launch(&mut self) -> std::io::Result<Child> {
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(self, 0);
+        self.spawn()
+    }
+}
+
+/// Сигнал группе из `launch`, а если процесс запущен без неё, то ему самому. Его ещё не дождались, номер занят им.
+#[cfg(unix)]
+fn signal(k: &Child, s: i32) {
+    let id = k.id() as i32;
+    // SAFETY: сигнал своим дочерним процессам
+    unsafe {
+        if libc::kill(-id, s) != 0 {
+            libc::kill(id, s);
+        }
+    }
+}
+
+/// Завершает утилиту вместе со всеми, кого она запустила.
+pub(crate) fn stop(k: &mut Child) {
+    #[cfg(unix)]
+    signal(k, libc::SIGKILL);
+    let _ = k.kill();
+    let _ = k.wait();
+}
+
+/// Замораживает процесс на время паузы или пускает дальше.
 pub(crate) fn suspend(k: &Child, on: bool) {
     #[cfg(unix)]
-    // SAFETY: сигнал своему дочернему процессу
-    unsafe {
-        libc::kill(k.id() as i32, if on { libc::SIGSTOP } else { libc::SIGCONT });
-    }
+    signal(k, if on { libc::SIGSTOP } else { libc::SIGCONT });
     #[cfg(windows)]
     {
         #[link(name = "ntdll")]
@@ -152,9 +181,9 @@ pub(crate) fn wait(mut kids: Vec<Child>, ctx: &Ctx) -> Result<()> {
         let mut asleep = false;
         while codes.iter().any(Option::is_none) {
             if ctx.cancel.is_cancelled() {
-                for k in &mut kids {
-                    let _ = k.kill();
-                    let _ = k.wait();
+                // уже завершившиеся пропускаем: их номер мог достаться другому
+                for (k, _) in kids.iter_mut().zip(&codes).filter(|x| x.1.is_none()) {
+                    stop(k);
                 }
                 bail!(CANCELLED);
             }
@@ -262,7 +291,7 @@ fn compress_to(bin: &Path, c: &Compress, tmp: &Path, ctx: &Ctx) -> Result<()> {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()?;
+            .launch()?;
         let pipe = a.stdout.take().expect("pipe");
         // у gzip и bzip2 нет уровня 0
         let lvl = if c.level == 0 { "-mx=1".into() } else { level };
@@ -272,12 +301,11 @@ fn compress_to(bin: &Path, c: &Compress, tmp: &Path, ctx: &Ctx) -> Result<()> {
             .stdin(pipe)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .spawn();
+            .launch();
         let b = match b {
             Ok(b) => b,
             Err(e) => {
-                let _ = a.kill();
-                let _ = a.wait();
+                stop(&mut a);
                 return Err(e.into());
             }
         };
@@ -305,7 +333,7 @@ fn compress_to(bin: &Path, c: &Compress, tmp: &Path, ctx: &Ctx) -> Result<()> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .launch()?;
     feed_password(&mut k, c.password.as_deref());
     wait(vec![k], ctx)
 }
@@ -341,7 +369,7 @@ pub fn extract(bin: &Path, x: &Extract, ctx: &Ctx) -> Result<PathBuf> {
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
-                .spawn()?;
+                .launch()?;
             let pipe = a.stdout.take().expect("pipe");
             let b = Command::new(bin)
                 .args(["x", "-si", "-ttar", "-y", "-bso0", "-bsp0", mode])
@@ -349,12 +377,11 @@ pub fn extract(bin: &Path, x: &Extract, ctx: &Ctx) -> Result<PathBuf> {
                 .stdin(pipe)
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
-                .spawn();
+                .launch();
             let b = match b {
                 Ok(b) => b,
                 Err(e) => {
-                    let _ = a.kill();
-                    let _ = a.wait();
+                    stop(&mut a);
                     return Err(e.into());
                 }
             };
@@ -368,7 +395,7 @@ pub fn extract(bin: &Path, x: &Extract, ctx: &Ctx) -> Result<PathBuf> {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()?;
+            .launch()?;
         feed_password(&mut k, x.password.as_deref());
         wait(vec![k], ctx)
     };

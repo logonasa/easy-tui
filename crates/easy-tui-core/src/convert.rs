@@ -1,6 +1,6 @@
 //! Преобразование видео, фото и звука. Видео и звук делает ffmpeg, фото — сама программа,
 //! а форматы, которых она не читает (HEIC, AVIF), сначала открывает подходящая утилита.
-use crate::archive::suspend;
+use crate::archive::{stop, suspend};
 use crate::fsops::{finish, Ctx, CANCELLED};
 use crate::naming::{reserve, unique_path};
 use crate::{proc, tr, trf, CancellationToken};
@@ -337,8 +337,7 @@ fn encode(p: &Path, tmp: &Path, o: &Options, i: &Info, before: u64, ctx: &Ctx) -
         let mut asleep = false;
         let status = loop {
             if ctx.cancel.is_cancelled() {
-                let _ = k.kill();
-                let _ = k.wait();
+                stop(&mut k);
                 bail!(CANCELLED);
             }
             if ctx.progress.flow.paused() != asleep {

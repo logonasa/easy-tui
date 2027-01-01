@@ -72,11 +72,10 @@ fn open_terminal(script: &Path) -> std::io::Result<()> {
     ok.then_some(()).ok_or_else(|| std::io::Error::other(tr!("не удалось открыть терминал", "could not open a terminal")))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn finds_resources_only_inside_app() {
         let r = resources(Path::new("/Applications/easy-tui.app/Contents/MacOS/easy-tui"));
@@ -86,7 +85,6 @@ mod tests {
         assert_eq!(resources(Path::new("/easy-tui")), None);
     }
 
-    #[cfg(unix)]
     #[test]
     fn bundled_tools_go_last_and_once() {
         let a = with_tools("/opt/homebrew/bin:/bin".as_ref(), "/t/bin".into()).unwrap();
